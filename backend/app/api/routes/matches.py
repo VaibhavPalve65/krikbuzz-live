@@ -7,9 +7,17 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.dependencies import get_db
+from app.api.dependencies import get_db, require_admin
 from app.db.models import Ball, Innings, Match
 from app.services.delivery_service import reconstruct_innings_score
+from app.services.simulator import (
+    DEMO_MATCH_ID,
+    CricketSimulator,
+    SimulatorConfigurationError,
+    SimulatorLockUnavailable,
+)
+from app.db.models import User
+from sqlalchemy.exc import SQLAlchemyError
 
 
 router = APIRouter(prefix="/matches")
@@ -152,3 +160,22 @@ def get_scorecard(
         status=match.status,
         innings=scorecards,
     )
+
+
+@router.post("/{match_id}/simulate")
+def simulate_match(
+    match_id: str,
+    session: Session = Depends(get_db),
+    _admin: User = Depends(require_admin),
+) -> dict[str, str]:
+    if match_id != DEMO_MATCH_ID:
+        raise HTTPException(status_code=404, detail="match not found")
+    if session.scalar(select(Match.id).where(Match.id == match_id)) is None:
+        raise HTTPException(status_code=404, detail="match not found")
+    try:
+        executed = CricketSimulator(session.get_bind()).run_once()
+    except (SQLAlchemyError, SimulatorConfigurationError) as error:
+        raise HTTPException(status_code=503, detail="simulation unavailable") from error
+    if not executed:
+        raise HTTPException(status_code=409, detail="simulation already running")
+    return {"status": "simulated", "match_id": match_id}
