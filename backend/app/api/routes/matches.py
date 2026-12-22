@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.api.dependencies import get_db, require_admin
 from app.db.models import Ball, Innings, Match
 from app.services.delivery_service import reconstruct_innings_score
+from app.services.delivery_service import CompletedMatchError
 from app.services.simulator import (
     DEMO_MATCH_ID,
     CricketSimulator,
@@ -174,6 +175,8 @@ def simulate_match(
         raise HTTPException(status_code=404, detail="match not found")
     try:
         executed = CricketSimulator(session.get_bind()).run_once()
+    except CompletedMatchError as error:
+        raise HTTPException(status_code=409, detail="match already completed") from error
     except (SQLAlchemyError, SimulatorConfigurationError) as error:
         raise HTTPException(status_code=503, detail="simulation unavailable") from error
     if not executed:

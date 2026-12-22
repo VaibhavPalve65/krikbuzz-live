@@ -11,14 +11,18 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.models import Ball, Innings, Match, Player
 from app.domain.cricket import Delivery, InningsScore
-from app.services.delivery_service import record_delivery, reconstruct_innings_score
+from app.services.delivery_service import (
+    CompletedMatchError,
+    MAX_LEGAL_BALLS,
+    record_delivery,
+    reconstruct_innings_score,
+)
 
 
 DEMO_MATCH_ID = "demo"
 INDIA = "India"
 AUSTRALIA = "Australia"
 SIMULATOR_LOCK_KEY = "krikbuzz-live:demo-simulator"
-MAX_LEGAL_BALLS = 20 * 6
 
 _TEAM_PLAYERS = {
     INDIA: (
@@ -289,6 +293,8 @@ class CricketSimulator:
                 # Another worker owns the lock. Do not generate or retry in a
                 # way that could bypass the singleton ownership decision.
                 return
+            except CompletedMatchError:
+                return
             except SQLAlchemyError:
                 # A disconnect invalidates the old connection and lock
                 # session. Retry only by acquiring a fresh, confirmed lock.
@@ -322,6 +328,8 @@ class CricketSimulator:
 
     def _record_next_delivery(self, session: Session) -> None:
         match = bootstrap_demo_match(session)
+        if match.status == "completed":
+            raise CompletedMatchError(f"match {match.id!r} is completed")
 
         innings = self._current_innings(session, match.id)
         players = list(
@@ -384,18 +392,6 @@ class CricketSimulator:
         )
         score.add_delivery(delivery)
 
-        if score.legal_balls >= MAX_LEGAL_BALLS or score.wickets >= 10:
-            innings.status = "completed"
-            session.add(
-                Innings(
-                    match_id=match.id,
-                    innings_number=innings.innings_number + 1,
-                    batting_team=innings.bowling_team,
-                    bowling_team=innings.batting_team,
-                    status="live",
-                )
-            )
-            session.flush()
 
     @staticmethod
     def _current_innings(session: Session, match_id: str) -> Innings:

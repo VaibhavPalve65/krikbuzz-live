@@ -17,6 +17,7 @@ from app.db.models import Ball, Innings, Match, Player
 from app.domain.cricket import Delivery
 from app.services.simulator import (
     AUSTRALIA,
+    CompletedMatchError,
     DEMO_MATCH_ID,
     INDIA,
     CricketSimulator,
@@ -463,6 +464,37 @@ def test_simulator_starts_next_innings_after_twenty_overs(
         ]
         assert illegal_positions
         assert all(position[1] <= 6 for position in illegal_positions)
+
+
+@requires_test_database
+def test_simulator_restart_does_not_reopen_completed_match(
+    test_engine, clean_database
+) -> None:
+    class WicketGenerator:
+        def next_delivery(self) -> Delivery:
+            return Delivery(wicket=True, wicket_type="bowled")
+
+    simulator = CricketSimulator(
+        test_engine, delivery_generator=WicketGenerator()
+    )
+    for _ in range(20):
+        simulator.run_once()
+
+    with sessionmaker(bind=test_engine, expire_on_commit=False)() as session:
+        assert session.scalar(
+            select(Match.status).where(Match.id == DEMO_MATCH_ID)
+        ) == "completed"
+        assert session.scalar(
+            select(text("count(*)")).select_from(Innings).where(
+                Innings.match_id == DEMO_MATCH_ID
+            )
+        ) == 2
+
+    restarted = CricketSimulator(
+        test_engine, delivery_generator=WicketGenerator()
+    )
+    with pytest.raises(CompletedMatchError):
+        restarted.run_once()
 
 
 @requires_test_database

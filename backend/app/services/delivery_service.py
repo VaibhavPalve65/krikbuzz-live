@@ -32,6 +32,24 @@ class WicketConsistencyError(DeliveryServiceError):
     pass
 
 
+class DuplicateDismissalError(DeliveryServiceError):
+    pass
+
+
+class CompletedInningsError(DeliveryServiceError):
+    pass
+
+
+class CompletedMatchError(DeliveryServiceError):
+    pass
+
+
+# The existing simulator format is a 20-over innings with ten wickets.
+INNINGS_OVERS = 20
+MAX_LEGAL_BALLS = INNINGS_OVERS * 6
+MAX_WICKETS = 10
+
+
 def record_delivery(
     session: Session,
     *,
@@ -55,6 +73,8 @@ def record_delivery(
     )
     if match is None:
         raise MatchNotFoundError(f"match {match_id!r} does not exist")
+    if match.status == "completed":
+        raise CompletedMatchError(f"match {match_id!r} is completed")
 
     innings = session.scalar(
         select(Innings).where(
@@ -66,6 +86,8 @@ def record_delivery(
         raise InningsNotFoundError(
             f"innings {innings_id!r} does not belong to match {match_id!r}"
         )
+    if innings.status == "completed":
+        raise CompletedInningsError(f"innings {innings_id!r} is completed")
 
     batter = _get_player(session, batter_id, match_id, "batter")
     bowler = _get_player(session, bowler_id, match_id, "bowler")
@@ -88,6 +110,17 @@ def record_delivery(
             "dismissed player",
             innings_id,
         )
+        already_dismissed = session.scalar(
+            select(Ball.id).where(
+                Ball.match_id == match.id,
+                Ball.innings_id == innings.id,
+                Ball.dismissed_player_id == dismissed_player.id,
+            )
+        )
+        if already_dismissed is not None:
+            raise DuplicateDismissalError(
+                f"player {dismissed_player.id!r} was already dismissed"
+            )
 
     next_seq = session.scalar(
         select(func.coalesce(func.max(Ball.seq), 0) + 1).where(
@@ -123,7 +156,63 @@ def record_delivery(
     session.add(ball)
     session.flush()
     publish_ball_notification(session, ball)
+    _advance_match_lifecycle(session, match, innings)
     return ball
+
+
+def _advance_match_lifecycle(
+    session: Session, match: Match, innings: Innings
+) -> None:
+    score = reconstruct_innings_score(
+        session, match_id=match.id, innings_id=innings.id
+    )
+    target_reached = False
+    if innings.innings_number == 2:
+        first_innings = session.scalar(
+            select(Innings).where(
+                Innings.match_id == match.id,
+                Innings.innings_number == 1,
+            )
+        )
+        if first_innings is not None:
+            first_score = reconstruct_innings_score(
+                session,
+                match_id=match.id,
+                innings_id=first_innings.id,
+            )
+            target_reached = score.total_runs >= first_score.total_runs + 1
+
+    innings_complete = (
+        score.wickets >= MAX_WICKETS
+        or score.legal_balls >= MAX_LEGAL_BALLS
+        or target_reached
+    )
+    if not innings_complete:
+        return
+
+    innings.status = "completed"
+    if innings.innings_number == 2:
+        match.status = "completed"
+        session.flush()
+        return
+
+    second_innings = session.scalar(
+        select(Innings).where(
+            Innings.match_id == match.id,
+            Innings.innings_number == 2,
+        )
+    )
+    if second_innings is None:
+        session.add(
+            Innings(
+                match_id=match.id,
+                innings_number=2,
+                batting_team=innings.bowling_team,
+                bowling_team=innings.batting_team,
+                status="live",
+            )
+        )
+    session.flush()
 
 
 def reconstruct_innings_score(

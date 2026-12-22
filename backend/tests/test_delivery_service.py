@@ -10,6 +10,9 @@ from app.db.base import Base
 from app.db.models import Ball, Innings, Match, Player
 from app.domain.cricket import Delivery
 from app.services.delivery_service import (
+    CompletedInningsError,
+    CompletedMatchError,
+    DuplicateDismissalError,
     InningsNotFoundError,
     MatchNotFoundError,
     PlayerNotFoundError,
@@ -17,6 +20,12 @@ from app.services.delivery_service import (
     WicketConsistencyError,
     record_delivery,
     reconstruct_innings_score,
+)
+from app.services.simulator import (
+    AUSTRALIA,
+    DEMO_MATCH_ID,
+    INDIA,
+    bootstrap_demo_match,
 )
 
 
@@ -94,6 +103,83 @@ def _seed_match(session: Session, match_id: str = "service-test") -> tuple[Match
     session.add(match)
     session.flush()
     return match, innings, players
+
+
+def _seed_completed_first_innings(
+    session: Session, first_innings_runs: int = 1
+) -> tuple[
+    Match,
+    Innings,
+    Innings,
+    list[Player],
+    list[Player],
+    Player,
+    Player,
+]:
+    match = bootstrap_demo_match(session)
+    first_innings = session.scalar(
+        select(Innings).where(
+            Innings.match_id == DEMO_MATCH_ID,
+            Innings.innings_number == 1,
+        )
+    )
+    assert first_innings is not None
+    batters = session.scalars(
+        select(Player)
+        .where(Player.match_id == DEMO_MATCH_ID, Player.team_name == INDIA)
+        .order_by(Player.id)
+    ).all()
+    first_bowler = session.scalar(
+        select(Player).where(
+            Player.match_id == DEMO_MATCH_ID,
+            Player.team_name == AUSTRALIA,
+        )
+    )
+    second_batters = session.scalars(
+        select(Player)
+        .where(Player.match_id == DEMO_MATCH_ID, Player.team_name == AUSTRALIA)
+        .order_by(Player.id)
+    ).all()
+    second_bowler = session.scalar(
+        select(Player).where(
+            Player.match_id == DEMO_MATCH_ID,
+            Player.team_name == INDIA,
+        )
+    )
+    assert len(batters) >= 10
+    assert len(second_batters) >= 10
+    assert first_bowler is not None
+    assert second_bowler is not None
+    for index, batter in enumerate(batters[:10]):
+        record_delivery(
+            session,
+            match_id=match.id,
+            innings_id=first_innings.id,
+            batter_id=batter.id,
+            bowler_id=first_bowler.id,
+            delivery=Delivery(
+                batter_runs=first_innings_runs if index == 0 else 0,
+                wicket=True,
+                wicket_type="bowled",
+            ),
+            dismissed_player_id=batter.id,
+        )
+    second_innings = session.scalar(
+        select(Innings).where(
+            Innings.match_id == DEMO_MATCH_ID,
+            Innings.innings_number == 2,
+        )
+    )
+    assert second_innings is not None
+    return (
+        match,
+        first_innings,
+        second_innings,
+        batters,
+        second_batters,
+        first_bowler,
+        second_bowler,
+    )
 
 
 def test_record_delivery_persists_all_fields(db_session: Session) -> None:
@@ -293,3 +379,253 @@ def test_caller_rollback_removes_flushed_delivery(db_session: Session) -> None:
         )
     ).all()
     assert persisted_balls == []
+
+
+@pytest.mark.parametrize("completion", ["target", "all_out", "overs"])
+def test_second_innings_completion_completes_match(
+    db_session: Session, completion: str
+) -> None:
+    (
+        match,
+        _first,
+        second,
+        _first_batters,
+        batters,
+        _first_bowler,
+        bowler,
+    ) = _seed_completed_first_innings(
+        db_session
+    )
+
+    if completion == "target":
+        record_delivery(
+            db_session,
+            match_id=match.id,
+            innings_id=second.id,
+            batter_id=batters[0].id,
+            bowler_id=bowler.id,
+            delivery=Delivery(batter_runs=2),
+        )
+    elif completion == "all_out":
+        for batter in batters[:10]:
+            record_delivery(
+                db_session,
+                match_id=match.id,
+                innings_id=second.id,
+                batter_id=batter.id,
+                bowler_id=bowler.id,
+                delivery=Delivery(wicket=True, wicket_type="bowled"),
+                dismissed_player_id=batter.id,
+            )
+    else:
+        for _ in range(120):
+            record_delivery(
+                db_session,
+                match_id=match.id,
+                innings_id=second.id,
+                batter_id=batters[0].id,
+                bowler_id=bowler.id,
+                delivery=Delivery(),
+            )
+
+    db_session.refresh(match)
+    db_session.refresh(second)
+    assert match.status == "completed"
+    assert second.status == "completed"
+    assert db_session.scalar(
+        select(text("count(*)")).select_from(Innings).where(
+            Innings.match_id == match.id
+        )
+    ) == 2
+
+
+def test_first_innings_completion_creates_only_second_innings(
+    db_session: Session,
+) -> None:
+    (
+        match,
+        first,
+        second,
+        _first_batters,
+        _second_batters,
+        _first_bowler,
+        _second_bowler,
+    ) = _seed_completed_first_innings(
+        db_session
+    )
+
+    assert first.status == "completed"
+    assert second.status == "live"
+    assert (second.batting_team, second.bowling_team) == (AUSTRALIA, INDIA)
+    assert match.status == "live"
+
+
+def test_tied_match_completes_without_creating_third_innings(
+    db_session: Session,
+) -> None:
+    (
+        match,
+        _first,
+        second,
+        _first_batters,
+        batters,
+        _first_bowler,
+        bowler,
+    ) = _seed_completed_first_innings(
+        db_session
+    )
+    record_delivery(
+        db_session,
+        match_id=match.id,
+        innings_id=second.id,
+        batter_id=batters[0].id,
+        bowler_id=bowler.id,
+        delivery=Delivery(batter_runs=1),
+    )
+    for batter in batters[:10]:
+        record_delivery(
+            db_session,
+            match_id=match.id,
+            innings_id=second.id,
+            batter_id=batter.id,
+            bowler_id=bowler.id,
+            delivery=Delivery(wicket=True, wicket_type="bowled"),
+            dismissed_player_id=batter.id,
+        )
+
+    assert match.status == "completed"
+    assert db_session.scalar(
+        select(text("count(*)")).select_from(Innings).where(
+            Innings.match_id == match.id
+        )
+    ) == 2
+
+
+def test_completed_innings_and_match_reject_deliveries(
+    db_session: Session,
+) -> None:
+    (
+        match,
+        first,
+        second,
+        _first_batters,
+        batters,
+        _first_bowler,
+        bowler,
+    ) = _seed_completed_first_innings(
+        db_session
+    )
+    with pytest.raises(CompletedInningsError):
+        record_delivery(
+            db_session,
+            match_id=match.id,
+            innings_id=first.id,
+            batter_id=batters[0].id,
+            bowler_id=bowler.id,
+            delivery=Delivery(),
+        )
+
+    record_delivery(
+        db_session,
+        match_id=match.id,
+        innings_id=second.id,
+        batter_id=batters[0].id,
+        bowler_id=bowler.id,
+        delivery=Delivery(batter_runs=2),
+    )
+    with pytest.raises(CompletedMatchError):
+        record_delivery(
+            db_session,
+            match_id=match.id,
+            innings_id=second.id,
+            batter_id=batters[0].id,
+            bowler_id=bowler.id,
+            delivery=Delivery(),
+        )
+
+
+def test_same_player_cannot_be_dismissed_twice(
+    db_session: Session,
+) -> None:
+    match, innings, players = _seed_match(db_session)
+    delivery = Delivery(wicket=True, wicket_type="bowled")
+    record_delivery(
+        db_session,
+        match_id=match.id,
+        innings_id=innings.id,
+        batter_id=players["batter"].id,
+        bowler_id=players["bowler"].id,
+        delivery=delivery,
+        dismissed_player_id=players["batter"].id,
+    )
+
+    with pytest.raises(DuplicateDismissalError):
+        record_delivery(
+            db_session,
+            match_id=match.id,
+            innings_id=innings.id,
+            batter_id=players["other_batter"].id,
+            bowler_id=players["bowler"].id,
+            delivery=delivery,
+            dismissed_player_id=players["batter"].id,
+        )
+
+def test_concurrent_second_innings_completion_has_one_winner(
+    test_engine,
+) -> None:
+    with test_engine.begin() as connection:
+        connection.execute(
+            text(
+                "TRUNCATE TABLE balls, innings, players, matches "
+                "RESTART IDENTITY CASCADE"
+            )
+        )
+    seed_factory = sessionmaker(bind=test_engine, expire_on_commit=False)
+    with seed_factory() as seed_session:
+        (
+            match,
+            _first,
+            second,
+            _first_batters,
+            batters,
+            _first_bowler,
+            bowler,
+        ) = _seed_completed_first_innings(
+            seed_session
+        )
+        seed_session.commit()
+        ids = (match.id, second.id, batters[0].id, bowler.id)
+
+    first_session = seed_factory()
+    record_delivery(
+        first_session,
+        match_id=ids[0],
+        innings_id=ids[1],
+        batter_id=ids[2],
+        bowler_id=ids[3],
+        delivery=Delivery(batter_runs=2),
+    )
+    result: dict[str, Exception] = {}
+
+    def write_second() -> None:
+        with seed_factory() as second_session:
+            try:
+                record_delivery(
+                    second_session,
+                    match_id=ids[0],
+                    innings_id=ids[1],
+                    batter_id=ids[2],
+                    bowler_id=ids[3],
+                    delivery=Delivery(batter_runs=2),
+                )
+            except Exception as error:  # pragma: no cover - asserted below
+                result["error"] = error
+
+    worker = threading.Thread(target=write_second)
+    worker.start()
+    first_session.commit()
+    worker.join(timeout=10)
+    first_session.close()
+
+    assert not worker.is_alive()
+    assert isinstance(result.get("error"), CompletedMatchError)
