@@ -14,6 +14,7 @@ DELIVERY_NOTIFICATION_CHANNEL = "krikbuzz_ball_events"
 def ball_event(ball: Ball) -> dict[str, object]:
     """Serialize a persisted ball for HTTP and WebSocket delivery."""
     return {
+        "type": "ball",
         "id": ball.id,
         "match_id": ball.match_id,
         "innings_id": ball.innings_id,

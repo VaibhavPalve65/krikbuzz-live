@@ -46,7 +46,7 @@ async def _send_ordered(
             websocket, hub, match_id, subscription, cursor
         )
     if sequence > cursor:
-        await websocket.send_json(event)
+        await _send_ball(websocket, event)
         cursor = sequence
         subscription.mark_sent(sequence)
     return cursor
@@ -66,7 +66,7 @@ async def _replay_history(
         for historic_event in page:
             historic_sequence = int(historic_event["seq"])
             if historic_sequence > cursor:
-                await websocket.send_json(historic_event)
+                await _send_ball(websocket, historic_event)
                 cursor = historic_sequence
                 subscription.mark_sent(cursor)
         if len(page) < HISTORY_PAGE_SIZE:
@@ -93,16 +93,20 @@ async def _cleanup_subscription(
     await asyncio.to_thread(hub.unsubscribe, subscription)
 
 
-@router.websocket("/ws/matches/{match_id}")
-async def match_websocket(
+async def _send_ball(
+    websocket: WebSocket, event: dict[str, object]
+) -> None:
+    payload = dict(event)
+    payload["type"] = "ball"
+    await websocket.send_json(payload)
+
+
+async def _serve_match_websocket(
     websocket: WebSocket,
     match_id: str,
-    hub: DeliveryHub = Depends(get_realtime_hub),
+    since: int,
+    hub: DeliveryHub,
 ) -> None:
-    since = _parse_since(websocket)
-    if since is None:
-        await websocket.close(code=1008, reason="since must be non-negative")
-        return
     try:
         exists = await asyncio.to_thread(hub.match_exists, match_id)
     except SQLAlchemyError:
@@ -215,3 +219,29 @@ async def match_websocket(
         await _cleanup_subscription(
             hub, subscription, receive_task, queue_task
         )
+
+
+@router.websocket("/ws")
+async def match_websocket_query(
+    websocket: WebSocket,
+    hub: DeliveryHub = Depends(get_realtime_hub),
+) -> None:
+    match_id = websocket.query_params.get("matchId")
+    since = _parse_since(websocket)
+    if not match_id or since is None:
+        await websocket.close(code=1008, reason="invalid matchId or since")
+        return
+    await _serve_match_websocket(websocket, match_id, since, hub)
+
+
+@router.websocket("/ws/matches/{match_id}")
+async def match_websocket_alias(
+    websocket: WebSocket,
+    match_id: str,
+    hub: DeliveryHub = Depends(get_realtime_hub),
+) -> None:
+    since = _parse_since(websocket)
+    if since is None:
+        await websocket.close(code=1008, reason="since must be non-negative")
+        return
+    await _serve_match_websocket(websocket, match_id, since, hub)

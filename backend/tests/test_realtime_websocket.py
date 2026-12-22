@@ -13,6 +13,7 @@ from app.realtime.hub import get_realtime_hub
 
 def _ball_event(sequence: int) -> dict[str, object]:
     return {
+        "type": "ball",
         "id": sequence,
         "match_id": "demo",
         "innings_id": 1,
@@ -91,6 +92,47 @@ def test_websocket_replays_historical_balls_and_delivers_live_events() -> None:
             assert websocket.receive_json()["seq"] == 1
             hub.emit(_ball_event(2))
             assert websocket.receive_json()["seq"] == 2
+    app.dependency_overrides.clear()
+
+
+def test_exact_ws_query_contract_replays_and_streams_ball_messages() -> None:
+    hub = FakeHub([_ball_event(1)])
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect("/ws?matchId=demo&since=0") as websocket:
+            historical = websocket.receive_json()
+            assert historical["type"] == "ball"
+            assert historical["seq"] == 1
+            hub.emit(_ball_event(2))
+            live = websocket.receive_json()
+            assert live["type"] == "ball"
+            assert live["seq"] == 2
+    app.dependency_overrides.clear()
+
+
+def test_exact_ws_contract_reconnects_after_since() -> None:
+    hub = FakeHub([_ball_event(1), _ball_event(2), _ball_event(3)])
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect("/ws?matchId=demo&since=2") as websocket:
+            event = websocket.receive_json()
+            assert event["type"] == "ball"
+            assert event["seq"] == 3
+    app.dependency_overrides.clear()
+
+
+def test_exact_ws_contract_rejects_invalid_match_and_since() -> None:
+    hub = FakeHub([])
+    app.dependency_overrides[get_realtime_hub] = lambda: hub
+    with TestClient(app) as client:
+        for url in (
+            "/ws?matchId=unknown&since=0",
+            "/ws?matchId=demo&since=-1",
+            "/ws?matchId=demo&since=not-an-integer",
+        ):
+            try:
+                with client.websocket_connect(url):
+                    raise AssertionError("invalid WebSocket request accepted")
+            except Exception as error:
+                assert "1008" in str(error) or getattr(error, "code", None) == 1008
     app.dependency_overrides.clear()
 
 
