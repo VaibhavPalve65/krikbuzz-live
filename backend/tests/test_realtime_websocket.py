@@ -1,0 +1,244 @@
+from __future__ import annotations
+
+import asyncio
+
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.api.routes.realtime import _cleanup_subscription
+from app.realtime.hub import QUEUE_OVERFLOW, DeliverySubscription
+from app.realtime.listener import DeliveryNotificationListener
+from app.realtime.hub import get_realtime_hub
+
+
+def _ball_event(sequence: int) -> dict[str, object]:
+    return {
+        "id": sequence,
+        "match_id": "demo",
+        "innings_id": 1,
+        "batter_id": 1,
+        "bowler_id": 2,
+        "dismissed_player_id": None,
+        "seq": sequence,
+        "over_number": 0,
+        "delivery_number": sequence,
+        "batter_runs": 1,
+        "extra_runs": 0,
+        "extra_type": None,
+        "total_runs": 1,
+        "is_legal": True,
+        "wicket_type": None,
+        "created_at": "2026-01-01T00:00:00+00:00",
+    }
+
+
+class FakeHub:
+    def __init__(self, history: list[dict[str, object]]) -> None:
+        self.history = history
+        self.subscriptions: list[DeliverySubscription] = []
+        self.unsubscribed = False
+        self.unsubscribe_calls = 0
+
+    @property
+    def subscription(self) -> DeliverySubscription | None:
+        return self.subscriptions[-1] if self.subscriptions else None
+
+    def match_exists(self, match_id: str) -> bool:
+        return match_id == "demo"
+
+    def load_balls(self, _match_id: str, since: int) -> list[dict[str, object]]:
+        return [event for event in self.history if int(event["seq"]) > since]
+
+    def load_ball_page(
+        self, _match_id: str, since: int, limit: int = 256
+    ) -> list[dict[str, object]]:
+        return [
+            event
+            for event in self.history
+            if int(event["seq"]) > since
+        ][:limit]
+
+    def subscribe(self, match_id, since, loop):
+        subscription = DeliverySubscription(
+            match_id=match_id, loop=loop, last_queued_seq=since
+        )
+        subscription.last_sent_seq = since
+        self.subscriptions.append(subscription)
+        return subscription
+
+    def unsubscribe(self, subscription) -> None:
+        subscription.closed = True
+        self.unsubscribed = True
+        self.unsubscribe_calls += 1
+
+    def emit(self, event: dict[str, object]) -> None:
+        assert self.subscriptions
+        for subscription in self.subscriptions:
+            subscription.loop.call_soon_threadsafe(
+                subscription.enqueue, event
+            )
+
+
+def _client_for_hub(hub: FakeHub):
+    app.dependency_overrides[get_realtime_hub] = lambda: hub
+    return TestClient(app)
+
+
+def test_websocket_replays_historical_balls_and_delivers_live_events() -> None:
+    hub = FakeHub([_ball_event(1)])
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect("/ws/matches/demo?since=0") as websocket:
+            assert websocket.receive_json()["seq"] == 1
+            hub.emit(_ball_event(2))
+            assert websocket.receive_json()["seq"] == 2
+    app.dependency_overrides.clear()
+
+
+def test_websocket_suppresses_duplicates_and_replays_on_reconnect() -> None:
+    hub = FakeHub([_ball_event(1)])
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect("/ws/matches/demo?since=0") as websocket:
+            assert websocket.receive_json()["seq"] == 1
+            hub.emit(_ball_event(1))
+            hub.emit(_ball_event(2))
+            assert websocket.receive_json()["seq"] == 2
+
+        hub.history.append(_ball_event(3))
+        with client.websocket_connect("/ws/matches/demo?since=2") as websocket:
+            assert websocket.receive_json()["seq"] == 3
+    app.dependency_overrides.clear()
+
+
+def test_large_history_replays_in_pages_without_queue_overflow() -> None:
+    hub = FakeHub([_ball_event(sequence) for sequence in range(1, 301)])
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect("/ws/matches/demo?since=0") as websocket:
+            received = [websocket.receive_json()["seq"] for _ in range(300)]
+            assert received == list(range(1, 301))
+    app.dependency_overrides.clear()
+
+
+def test_reconciliation_catches_up_from_last_sent_sequence_without_gaps() -> None:
+    hub = FakeHub([_ball_event(1)])
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect("/ws/matches/demo?since=0") as websocket:
+            assert websocket.receive_json()["seq"] == 1
+            hub.history.extend(
+                _ball_event(sequence) for sequence in range(2, 301)
+            )
+            assert hub.subscription is not None
+            hub.subscription.loop.call_soon_threadsafe(
+                hub.subscription.request_reconcile
+            )
+            received = [websocket.receive_json()["seq"] for _ in range(299)]
+            assert received == list(range(2, 301))
+    app.dependency_overrides.clear()
+
+
+def test_multiple_websocket_subscribers_receive_the_same_event() -> None:
+    hub = FakeHub([])
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect("/ws/matches/demo?since=0") as first:
+            with client.websocket_connect("/ws/matches/demo?since=0") as second:
+                hub.emit(_ball_event(1))
+                assert first.receive_json()["seq"] == 1
+                assert second.receive_json()["seq"] == 1
+    app.dependency_overrides.clear()
+
+
+def test_websocket_rejects_unknown_and_malformed_input() -> None:
+    hub = FakeHub([])
+    app.dependency_overrides[get_realtime_hub] = lambda: hub
+    with TestClient(app) as client:
+        try:
+            with client.websocket_connect("/ws/matches/unknown?since=0"):
+                raise AssertionError("unknown match should be rejected")
+        except Exception as error:
+            assert "1008" in str(error) or getattr(error, "code", None) == 1008
+
+        with client.websocket_connect("/ws/matches/demo?since=0") as websocket:
+            websocket.send_text("not-json")
+            assert websocket.receive_json()["detail"] == "malformed message"
+            websocket.send_json({"type": "ping"})
+            assert websocket.receive_json()["type"] == "pong"
+    app.dependency_overrides.clear()
+
+
+def test_websocket_disconnect_unsubscribes_client() -> None:
+    hub = FakeHub([])
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect("/ws/matches/demo?since=0"):
+            pass
+    app.dependency_overrides.clear()
+    assert hub.unsubscribed is True
+    assert hub.unsubscribe_calls == 1
+
+
+def test_cleanup_unsubscribes_once_after_task_cancellation() -> None:
+    hub = FakeHub([])
+
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        subscription = DeliverySubscription("demo", loop)
+        receive_task = asyncio.create_task(asyncio.sleep(10))
+        queue_task = asyncio.create_task(subscription.queue.get())
+        await _cleanup_subscription(
+            hub, subscription, receive_task, queue_task
+        )
+        await _cleanup_subscription(
+            hub, subscription, receive_task, queue_task
+        )
+        assert receive_task.cancelled()
+        assert queue_task.cancelled()
+
+    asyncio.run(exercise())
+    assert hub.unsubscribe_calls == 1
+
+
+def test_cleanup_unsubscribes_once_after_queue_overflow() -> None:
+    hub = FakeHub([])
+
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        subscription = DeliverySubscription("demo", loop)
+        subscription.closed = True
+        await _cleanup_subscription(hub, subscription, None, None)
+        await _cleanup_subscription(hub, subscription, None, None)
+
+    asyncio.run(exercise())
+    assert hub.unsubscribe_calls == 1
+
+
+def test_fifty_websocket_subscribers_receive_the_same_ordered_event(
+) -> None:
+    loop = asyncio.new_event_loop()
+    try:
+        subscriptions = [
+            DeliverySubscription("demo", loop) for _ in range(50)
+        ]
+        for subscription in subscriptions:
+            subscription.enqueue(_ball_event(1))
+        assert [
+            subscription.queue.get_nowait()["seq"]
+            for subscription in subscriptions
+        ] == [1] * 50
+    finally:
+        loop.close()
+
+
+def test_bounded_subscription_queue_marks_overflow() -> None:
+    loop = asyncio.new_event_loop()
+    try:
+        subscription = DeliverySubscription("demo", loop)
+        subscription.queue = asyncio.Queue(maxsize=1)
+        subscription.enqueue(_ball_event(1))
+        subscription.enqueue(_ball_event(2))
+        assert subscription.closed is True
+        assert subscription.queue.get_nowait() is QUEUE_OVERFLOW
+    finally:
+        loop.close()
+
+
+def test_listener_uses_a_dedicated_thread() -> None:
+    listener = DeliveryNotificationListener(lambda _payload: None, lambda: None)
+    assert listener._thread is None

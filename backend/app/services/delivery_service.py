@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import Ball, Innings, Match, Player
 from app.domain.cricket.scoring import Delivery, InningsScore, validate_delivery
+from app.realtime.events import publish_ball_notification
 
 
 class DeliveryServiceError(ValueError):
@@ -121,6 +122,7 @@ def record_delivery(
     )
     session.add(ball)
     session.flush()
+    publish_ball_notification(session, ball)
     return ball
 
 

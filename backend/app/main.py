@@ -2,7 +2,9 @@ from fastapi import FastAPI
 
 from app.api.routes.health import router as health_router
 from app.api.routes.matches import router as matches_router
+from app.api.routes.realtime import router as realtime_router
 
 app = FastAPI(title="Krikbuzz Live API", version="0.1.0")
 app.include_router(health_router, prefix="/api")
 app.include_router(matches_router, prefix="/api")
+app.include_router(realtime_router)
