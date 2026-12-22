@@ -23,3 +23,13 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 uvicorn app.main:app --reload
 ```
+
+### Run the standalone simulator worker
+
+The simulator runs independently from FastAPI and uses PostgreSQL advisory
+locking to ensure only one worker is active:
+
+```bash
+cd backend
+python -m app.worker
+```
