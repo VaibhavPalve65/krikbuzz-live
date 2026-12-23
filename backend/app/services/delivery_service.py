@@ -6,6 +6,8 @@ from sqlalchemy.orm import Session
 from app.db.models import Ball, Innings, Match, Player
 from app.domain.cricket.scoring import Delivery, InningsScore, validate_delivery
 from app.realtime.events import publish_ball_notification
+from app.services.match_format import INNINGS_OVERS, MAX_LEGAL_BALLS, MAX_WICKETS
+from app.services.prediction_service import settle_over_predictions
 
 
 class DeliveryServiceError(ValueError):
@@ -42,12 +44,6 @@ class CompletedInningsError(DeliveryServiceError):
 
 class CompletedMatchError(DeliveryServiceError):
     pass
-
-
-# The existing simulator format is a 20-over innings with ten wickets.
-INNINGS_OVERS = 20
-MAX_LEGAL_BALLS = INNINGS_OVERS * 6
-MAX_WICKETS = 10
 
 
 def record_delivery(
@@ -157,6 +153,13 @@ def record_delivery(
     session.flush()
     publish_ball_notification(session, ball)
     _advance_match_lifecycle(session, match, innings)
+    settle_over_predictions(
+        session,
+        match_id=match.id,
+        innings_number=innings.innings_number,
+        over_number=ball.over_number,
+        force=innings.status == "completed",
+    )
     return ball
 
 

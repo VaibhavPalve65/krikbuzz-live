@@ -13,7 +13,6 @@ from app.db.models import Ball, Innings, Match, Player
 from app.domain.cricket import Delivery, InningsScore
 from app.services.delivery_service import (
     CompletedMatchError,
-    MAX_LEGAL_BALLS,
     record_delivery,
     reconstruct_innings_score,
 )
