@@ -5,10 +5,11 @@ import json
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.db.models import Ball
+from app.db.models import Ball, ChatMessage
 
 
 DELIVERY_NOTIFICATION_CHANNEL = "krikbuzz_ball_events"
+CHAT_NOTIFICATION_CHANNEL = "krikbuzz_chat_events"
 
 
 def ball_event(ball: Ball) -> dict[str, object]:
@@ -55,4 +56,32 @@ def publish_ball_notification(session: Session, ball: Ball) -> None:
             "channel": DELIVERY_NOTIFICATION_CHANNEL,
             "payload": payload,
         },
+    )
+
+
+def chat_event(message: ChatMessage) -> dict[str, object]:
+    """Serialize a persisted chat message for HTTP and WebSocket delivery."""
+    return {
+        "type": "chat",
+        "id": message.id,
+        "message_id": message.id,
+        "match_id": message.match_id,
+        "display_name": message.user.name,
+        "text": message.text,
+        "created_at": message.created_at.isoformat(),
+    }
+
+
+def publish_chat_notification(session: Session, message: ChatMessage) -> None:
+    """Queue a transactional notification for a persisted chat message."""
+    bind = session.get_bind()
+    if bind.dialect.name != "postgresql":
+        return
+    payload = json.dumps(
+        {"message_id": message.id, "match_id": message.match_id},
+        separators=(",", ":"),
+    )
+    session.execute(
+        text("SELECT pg_notify(:channel, :payload)"),
+        {"channel": CHAT_NOTIFICATION_CHANNEL, "payload": payload},
     )

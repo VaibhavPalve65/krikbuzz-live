@@ -78,20 +78,37 @@ async def _cleanup_subscription(
     subscription: DeliverySubscription,
     receive_task: asyncio.Task[object] | None,
     queue_task: asyncio.Task[object] | None,
+    chat_task: asyncio.Task[object] | None = None,
 ) -> None:
-    """Cancel pending tasks and unsubscribe exactly once."""
+    """Cancel pending tasks and always unsubscribe exactly once."""
     if subscription.cleanup_complete:
         return
+
     subscription.cleanup_complete = True
 
-    tasks = [task for task in (receive_task, queue_task) if task is not None]
+    tasks = [
+        task
+        for task in (receive_task, queue_task, chat_task)
+        if task is not None
+    ]
+
     for task in tasks:
         if not task.done():
             task.cancel()
-    if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
-    await asyncio.to_thread(hub.unsubscribe, subscription)
 
+    try:
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        unsubscribe_task = asyncio.create_task(
+            asyncio.to_thread(hub.unsubscribe, subscription)
+        )
+
+        try:
+            await asyncio.shield(unsubscribe_task)
+        except asyncio.CancelledError:
+            await unsubscribe_task
+            raise
 
 async def _send_ball(
     websocket: WebSocket, event: dict[str, object]
@@ -99,6 +116,49 @@ async def _send_ball(
     payload = dict(event)
     payload["type"] = "ball"
     await websocket.send_json(payload)
+
+
+async def _send_chat(websocket: WebSocket, event: dict[str, object]) -> None:
+    await websocket.send_json(dict(event))
+
+
+async def _load_recent_chat(
+    websocket: WebSocket,
+    hub: DeliveryHub,
+    match_id: str,
+    subscription: DeliverySubscription,
+) -> None:
+    loader = getattr(hub, "load_recent_chat", None)
+    if loader is None:
+        return
+    events = await asyncio.to_thread(loader, match_id)
+    for event in events:
+        message_id = int(event["message_id"])
+        if message_id > subscription.last_chat_id:
+            await _send_chat(websocket, event)
+            subscription.mark_chat_sent(message_id)
+
+
+async def _replay_chat_history(
+    websocket: WebSocket,
+    hub: DeliveryHub,
+    match_id: str,
+    subscription: DeliverySubscription,
+) -> None:
+    loader = getattr(hub, "load_chat_page", None)
+    if loader is None:
+        return
+    while True:
+        page = await asyncio.to_thread(
+            loader, match_id, subscription.last_chat_id
+        )
+        for event in page:
+            message_id = int(event["message_id"])
+            if message_id > subscription.last_chat_id:
+                await _send_chat(websocket, event)
+                subscription.mark_chat_sent(message_id)
+        if len(page) < HISTORY_PAGE_SIZE:
+            return
 
 
 async def _serve_match_websocket(
@@ -122,24 +182,27 @@ async def _serve_match_websocket(
         websocket.receive()
     )
     queue_task: asyncio.Task[object] | None = None
+    chat_task: asyncio.Task[object] | None = None
     cursor = since
     try:
         cursor = await _replay_history(
             websocket, hub, match_id, subscription, cursor
         )
+        await _load_recent_chat(websocket, hub, match_id, subscription)
 
         while True:
             queue_task = asyncio.create_task(subscription.queue.get())
+            chat_task = asyncio.create_task(subscription.chat_queue.get())
             done, pending = await asyncio.wait(
-                {queue_task, receive_task},
+                {queue_task, chat_task, receive_task},
                 timeout=HEARTBEAT_SECONDS,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             for task in pending:
-                if task is queue_task:
+                if task in (queue_task, chat_task):
                     task.cancel()
             pending_queue_tasks = [
-                task for task in pending if task is queue_task
+                task for task in pending if task in (queue_task, chat_task)
             ]
             if pending_queue_tasks:
                 await asyncio.gather(
@@ -209,15 +272,40 @@ async def _serve_match_websocket(
                     cursor = await _replay_history(
                         websocket, hub, match_id, subscription, cursor
                     )
+                    await _replay_chat_history(
+                        websocket, hub, match_id, subscription
+                    )
                     continue
                 cursor = await _send_ordered(
                     websocket, hub, match_id, subscription, event, cursor
                 )
+
+            if chat_task in done:
+                event = chat_task.result()
+                if event is QUEUE_OVERFLOW:
+                    await websocket.close(
+                        code=1013, reason="chat queue overflow"
+                    )
+                    return
+                if event is RECONCILE:
+                    subscription.begin_reconcile()
+                    cursor = await _replay_history(
+                        websocket, hub, match_id, subscription, cursor
+                    )
+                    await _replay_chat_history(
+                        websocket, hub, match_id, subscription
+                    )
+                    continue
+                message_id = int(event["message_id"])
+
+                if message_id > subscription.last_chat_id:
+                    await _send_chat(websocket, event)
+                    subscription.mark_chat_sent(message_id)
     except WebSocketDisconnect:
         return
     finally:
         await _cleanup_subscription(
-            hub, subscription, receive_task, queue_task
+            hub, subscription, receive_task, queue_task, chat_task
         )
 
 

@@ -9,7 +9,10 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import DATABASE_URL
-from app.realtime.events import DELIVERY_NOTIFICATION_CHANNEL
+from app.realtime.events import (
+    CHAT_NOTIFICATION_CHANNEL,
+    DELIVERY_NOTIFICATION_CHANNEL,
+)
 
 
 NotificationHandler = Callable[[dict[str, object]], None]
@@ -75,9 +78,8 @@ class DeliveryNotificationListener:
                 )
                 with self._connection_lock:
                     self._connection = connection
-                connection.execute(
-                    f"LISTEN {DELIVERY_NOTIFICATION_CHANNEL}"
-                )
+                connection.execute(f"LISTEN {DELIVERY_NOTIFICATION_CHANNEL}")
+                connection.execute(f"LISTEN {CHAT_NOTIFICATION_CHANNEL}")
                 self._on_reconnect()
                 # psycopg's notifies() generator ends normally when its
                 # timeout expires. Re-enter it on the same connection so an
@@ -92,6 +94,7 @@ class DeliveryNotificationListener:
                             continue
                         if not isinstance(payload, dict):
                             continue
+                        payload["_channel"] = notification.channel
                         self._on_notification(payload)
             except (
                 psycopg.Error,

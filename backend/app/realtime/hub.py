@@ -5,10 +5,10 @@ import threading
 from dataclasses import dataclass, field
 
 from sqlalchemy import Engine, select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, joinedload, sessionmaker
 
-from app.db.models import Ball, Match
-from app.realtime.events import ball_event
+from app.db.models import Ball, ChatMessage, Match
+from app.realtime.events import CHAT_NOTIFICATION_CHANNEL, ball_event, chat_event
 from app.realtime.listener import DeliveryNotificationListener
 
 
@@ -27,6 +27,11 @@ class DeliverySubscription:
     )
     last_sent_seq: int = 0
     last_queued_seq: int = 0
+    chat_queue: asyncio.Queue[object] = field(
+        default_factory=lambda: asyncio.Queue(maxsize=QUEUE_SIZE)
+    )
+    last_chat_id: int = 0
+    last_queued_chat_id: int = 0
     reconcile_pending: bool = False
     closed: bool = False
     cleanup_complete: bool = False
@@ -50,9 +55,28 @@ class DeliverySubscription:
         self.last_queued_seq = sequence
         self.queue.put_nowait(event)
 
+    def enqueue_chat(self, event: dict[str, object]) -> None:
+        if self.closed or self.reconcile_pending or event["match_id"] != self.match_id:
+            return
+        message_id = int(event["message_id"])
+        if message_id <= self.last_queued_chat_id:
+            return
+        if self.chat_queue.full():
+            self.closed = True
+            while not self.chat_queue.empty():
+                self.chat_queue.get_nowait()
+            self.chat_queue.put_nowait(QUEUE_OVERFLOW)
+            return
+        self.last_queued_chat_id = message_id
+        self.chat_queue.put_nowait(event)
+
     def mark_sent(self, sequence: int) -> None:
         self.last_sent_seq = max(self.last_sent_seq, sequence)
         self.last_queued_seq = max(self.last_queued_seq, sequence)
+
+    def mark_chat_sent(self, message_id: int) -> None:
+        self.last_chat_id = max(self.last_chat_id, message_id)
+        self.last_queued_chat_id = max(self.last_queued_chat_id, message_id)
 
     def request_reconcile(self) -> None:
         if self.closed:
@@ -61,11 +85,14 @@ class DeliverySubscription:
         self.last_queued_seq = self.last_sent_seq
         while not self.queue.empty():
             self.queue.get_nowait()
+        while not self.chat_queue.empty():
+            self.chat_queue.get_nowait()
         self.queue.put_nowait(RECONCILE)
 
     def begin_reconcile(self) -> None:
         self.reconcile_pending = False
         self.last_queued_seq = self.last_sent_seq
+        self.last_queued_chat_id = self.last_chat_id
 
 
 class DeliveryHub:
@@ -124,6 +151,9 @@ class DeliveryHub:
             return [ball_event(ball) for ball in balls]
 
     def _handle_notification(self, payload: dict[str, object]) -> None:
+        if payload.get("_channel") == CHAT_NOTIFICATION_CHANNEL:
+            self._handle_chat_notification(payload)
+            return
         match_id = payload.get("match_id")
         sequence = payload.get("seq")
         if not isinstance(match_id, str) or not isinstance(sequence, int):
@@ -138,6 +168,24 @@ class DeliveryHub:
             if ball is None:
                 return
             self.publish(ball_event(ball))
+
+    def _handle_chat_notification(self, payload: dict[str, object]) -> None:
+        match_id = payload.get("match_id")
+        message_id = payload.get("message_id")
+        if not isinstance(match_id, str) or not isinstance(message_id, int):
+            return
+        with sessionmaker(bind=self.engine)() as session:
+            message = session.scalar(
+                select(ChatMessage)
+                .options(joinedload(ChatMessage.user))
+                .where(
+                    ChatMessage.match_id == match_id,
+                    ChatMessage.id == message_id,
+                )
+            )
+            if message is None:
+                return
+            self.publish_chat(chat_event(message))
 
     def _reconcile(self) -> None:
         with self._lock:
@@ -154,6 +202,47 @@ class DeliveryHub:
             subscription.loop.call_soon_threadsafe(
                 subscription.enqueue, event
             )
+
+    def publish_chat(self, event: dict[str, object]) -> None:
+        with self._lock:
+            subscriptions = tuple(self._subscriptions)
+        for subscription in subscriptions:
+            subscription.loop.call_soon_threadsafe(
+                subscription.enqueue_chat, event
+            )
+
+    def load_chat_page(
+        self, match_id: str, after_id: int, limit: int = HISTORY_PAGE_SIZE
+    ) -> list[dict[str, object]]:
+        with sessionmaker(bind=self.engine)() as session:
+            messages = session.scalars(
+                select(ChatMessage)
+                .options(joinedload(ChatMessage.user))
+                .where(
+                    ChatMessage.match_id == match_id,
+                    ChatMessage.id > after_id,
+                    ChatMessage.moderation_status == "approved",
+                )
+                .order_by(ChatMessage.id)
+                .limit(limit)
+            ).all()
+            return [chat_event(message) for message in messages]
+
+    def load_recent_chat(
+        self, match_id: str, limit: int = 50
+    ) -> list[dict[str, object]]:
+        with sessionmaker(bind=self.engine)() as session:
+            messages = session.scalars(
+                select(ChatMessage)
+                .options(joinedload(ChatMessage.user))
+                .where(
+                    ChatMessage.match_id == match_id,
+                    ChatMessage.moderation_status == "approved",
+                )
+                .order_by(ChatMessage.id.desc())
+                .limit(limit)
+            ).all()
+            return [chat_event(message) for message in reversed(messages)]
 
 
 _default_hub: DeliveryHub | None = None

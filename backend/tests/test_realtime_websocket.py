@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import asyncio
@@ -6,9 +7,12 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.api.routes.realtime import _cleanup_subscription
-from app.realtime.hub import QUEUE_OVERFLOW, DeliverySubscription
+from app.realtime.hub import (
+    QUEUE_OVERFLOW,
+    DeliverySubscription,
+    get_realtime_hub,
+)
 from app.realtime.listener import DeliveryNotificationListener
-from app.realtime.hub import get_realtime_hub
 
 
 def _ball_event(sequence: int) -> dict[str, object]:
@@ -33,9 +37,32 @@ def _ball_event(sequence: int) -> dict[str, object]:
     }
 
 
+def _chat_event(
+    message_id: int,
+    match_id: str = "demo",
+    message_text: str = "Great shot!",
+) -> dict[str, object]:
+    return {
+        "type": "chat",
+        "id": message_id,
+        "message_id": message_id,
+        "match_id": match_id,
+        "display_name": "Fan",
+        "text": message_text,
+        "created_at": "2026-01-01T00:00:00+00:00",
+    }
+
+
 class FakeHub:
-    def __init__(self, history: list[dict[str, object]]) -> None:
+    def __init__(
+        self,
+        history: list[dict[str, object]],
+        chat_history: list[dict[str, object]] | None = None,
+    ) -> None:
         self.history = history
+        self.chat_history = (
+            chat_history if chat_history is not None else []
+        )
         self.subscriptions: list[DeliverySubscription] = []
         self.unsubscribed = False
         self.unsubscribe_calls = 0
@@ -47,11 +74,22 @@ class FakeHub:
     def match_exists(self, match_id: str) -> bool:
         return match_id == "demo"
 
-    def load_balls(self, _match_id: str, since: int) -> list[dict[str, object]]:
-        return [event for event in self.history if int(event["seq"]) > since]
+    def load_balls(
+        self,
+        _match_id: str,
+        since: int,
+    ) -> list[dict[str, object]]:
+        return [
+            event
+            for event in self.history
+            if int(event["seq"]) > since
+        ]
 
     def load_ball_page(
-        self, _match_id: str, since: int, limit: int = 256
+        self,
+        _match_id: str,
+        since: int,
+        limit: int = 256,
     ) -> list[dict[str, object]]:
         return [
             event
@@ -59,9 +97,36 @@ class FakeHub:
             if int(event["seq"]) > since
         ][:limit]
 
+    def load_recent_chat(
+        self,
+        match_id: str,
+        limit: int = 50,
+    ) -> list[dict[str, object]]:
+        messages = [
+            event
+            for event in self.chat_history
+            if event["match_id"] == match_id
+        ]
+        return messages[-limit:]
+
+    def load_chat_page(
+        self,
+        match_id: str,
+        after_id: int,
+        limit: int = 256,
+    ) -> list[dict[str, object]]:
+        return [
+            event
+            for event in self.chat_history
+            if event["match_id"] == match_id
+            and int(event["message_id"]) > after_id
+        ][:limit]
+
     def subscribe(self, match_id, since, loop):
         subscription = DeliverySubscription(
-            match_id=match_id, loop=loop, last_queued_seq=since
+            match_id=match_id,
+            loop=loop,
+            last_queued_seq=since,
         )
         subscription.last_sent_seq = since
         self.subscriptions.append(subscription)
@@ -74,9 +139,18 @@ class FakeHub:
 
     def emit(self, event: dict[str, object]) -> None:
         assert self.subscriptions
+
         for subscription in self.subscriptions:
             subscription.loop.call_soon_threadsafe(
-                subscription.enqueue, event
+                subscription.enqueue,
+                event,
+            )
+
+    def emit_chat(self, event: dict[str, object]) -> None:
+        for subscription in self.subscriptions:
+            subscription.loop.call_soon_threadsafe(
+                subscription.enqueue_chat,
+                event,
             )
 
 
@@ -85,43 +159,70 @@ def _client_for_hub(hub: FakeHub):
     return TestClient(app)
 
 
+# ============================================================
+# EXISTING BALL WEBSOCKET TESTS
+# ============================================================
+
+
 def test_websocket_replays_historical_balls_and_delivers_live_events() -> None:
     hub = FakeHub([_ball_event(1)])
+
     with _client_for_hub(hub) as client:
-        with client.websocket_connect("/ws/matches/demo?since=0") as websocket:
+        with client.websocket_connect(
+            "/ws/matches/demo?since=0"
+        ) as websocket:
             assert websocket.receive_json()["seq"] == 1
+
             hub.emit(_ball_event(2))
+
             assert websocket.receive_json()["seq"] == 2
+
     app.dependency_overrides.clear()
 
 
 def test_exact_ws_query_contract_replays_and_streams_ball_messages() -> None:
     hub = FakeHub([_ball_event(1)])
+
     with _client_for_hub(hub) as client:
-        with client.websocket_connect("/ws?matchId=demo&since=0") as websocket:
+        with client.websocket_connect(
+            "/ws?matchId=demo&since=0"
+        ) as websocket:
             historical = websocket.receive_json()
+
             assert historical["type"] == "ball"
             assert historical["seq"] == 1
+
             hub.emit(_ball_event(2))
+
             live = websocket.receive_json()
+
             assert live["type"] == "ball"
             assert live["seq"] == 2
+
     app.dependency_overrides.clear()
 
 
 def test_exact_ws_contract_reconnects_after_since() -> None:
-    hub = FakeHub([_ball_event(1), _ball_event(2), _ball_event(3)])
+    hub = FakeHub(
+        [_ball_event(1), _ball_event(2), _ball_event(3)]
+    )
+
     with _client_for_hub(hub) as client:
-        with client.websocket_connect("/ws?matchId=demo&since=2") as websocket:
+        with client.websocket_connect(
+            "/ws?matchId=demo&since=2"
+        ) as websocket:
             event = websocket.receive_json()
+
             assert event["type"] == "ball"
             assert event["seq"] == 3
+
     app.dependency_overrides.clear()
 
 
 def test_exact_ws_contract_rejects_invalid_match_and_since() -> None:
     hub = FakeHub([])
     app.dependency_overrides[get_realtime_hub] = lambda: hub
+
     with TestClient(app) as client:
         for url in (
             "/ws?matchId=unknown&since=0",
@@ -130,91 +231,160 @@ def test_exact_ws_contract_rejects_invalid_match_and_since() -> None:
         ):
             try:
                 with client.websocket_connect(url):
-                    raise AssertionError("invalid WebSocket request accepted")
+                    raise AssertionError(
+                        "invalid WebSocket request accepted"
+                    )
             except Exception as error:
-                assert "1008" in str(error) or getattr(error, "code", None) == 1008
+                assert (
+                    "1008" in str(error)
+                    or getattr(error, "code", None) == 1008
+                )
+
     app.dependency_overrides.clear()
 
 
 def test_websocket_suppresses_duplicates_and_replays_on_reconnect() -> None:
     hub = FakeHub([_ball_event(1)])
+
     with _client_for_hub(hub) as client:
-        with client.websocket_connect("/ws/matches/demo?since=0") as websocket:
+        with client.websocket_connect(
+            "/ws/matches/demo?since=0"
+        ) as websocket:
             assert websocket.receive_json()["seq"] == 1
+
             hub.emit(_ball_event(1))
             hub.emit(_ball_event(2))
+
             assert websocket.receive_json()["seq"] == 2
 
         hub.history.append(_ball_event(3))
-        with client.websocket_connect("/ws/matches/demo?since=2") as websocket:
+
+        with client.websocket_connect(
+            "/ws/matches/demo?since=2"
+        ) as websocket:
             assert websocket.receive_json()["seq"] == 3
+
     app.dependency_overrides.clear()
 
 
 def test_large_history_replays_in_pages_without_queue_overflow() -> None:
-    hub = FakeHub([_ball_event(sequence) for sequence in range(1, 301)])
+    hub = FakeHub(
+        [_ball_event(sequence) for sequence in range(1, 301)]
+    )
+
     with _client_for_hub(hub) as client:
-        with client.websocket_connect("/ws/matches/demo?since=0") as websocket:
-            received = [websocket.receive_json()["seq"] for _ in range(300)]
+        with client.websocket_connect(
+            "/ws/matches/demo?since=0"
+        ) as websocket:
+            received = [
+                websocket.receive_json()["seq"]
+                for _ in range(300)
+            ]
+
             assert received == list(range(1, 301))
+
     app.dependency_overrides.clear()
 
 
 def test_reconciliation_catches_up_from_last_sent_sequence_without_gaps() -> None:
     hub = FakeHub([_ball_event(1)])
+
     with _client_for_hub(hub) as client:
-        with client.websocket_connect("/ws/matches/demo?since=0") as websocket:
+        with client.websocket_connect(
+            "/ws/matches/demo?since=0"
+        ) as websocket:
             assert websocket.receive_json()["seq"] == 1
+
             hub.history.extend(
-                _ball_event(sequence) for sequence in range(2, 301)
+                _ball_event(sequence)
+                for sequence in range(2, 301)
             )
+
             assert hub.subscription is not None
+
             hub.subscription.loop.call_soon_threadsafe(
                 hub.subscription.request_reconcile
             )
-            received = [websocket.receive_json()["seq"] for _ in range(299)]
+
+            received = [
+                websocket.receive_json()["seq"]
+                for _ in range(299)
+            ]
+
             assert received == list(range(2, 301))
+
     app.dependency_overrides.clear()
 
 
 def test_multiple_websocket_subscribers_receive_the_same_event() -> None:
     hub = FakeHub([])
+
     with _client_for_hub(hub) as client:
-        with client.websocket_connect("/ws/matches/demo?since=0") as first:
-            with client.websocket_connect("/ws/matches/demo?since=0") as second:
+        with client.websocket_connect(
+            "/ws/matches/demo?since=0"
+        ) as first:
+            with client.websocket_connect(
+                "/ws/matches/demo?since=0"
+            ) as second:
                 hub.emit(_ball_event(1))
+
                 assert first.receive_json()["seq"] == 1
                 assert second.receive_json()["seq"] == 1
+
     app.dependency_overrides.clear()
 
 
 def test_websocket_rejects_unknown_and_malformed_input() -> None:
     hub = FakeHub([])
     app.dependency_overrides[get_realtime_hub] = lambda: hub
+
     with TestClient(app) as client:
         try:
-            with client.websocket_connect("/ws/matches/unknown?since=0"):
-                raise AssertionError("unknown match should be rejected")
+            with client.websocket_connect(
+                "/ws/matches/unknown?since=0"
+            ):
+                raise AssertionError(
+                    "unknown match should be rejected"
+                )
         except Exception as error:
-            assert "1008" in str(error) or getattr(error, "code", None) == 1008
+            assert (
+                "1008" in str(error)
+                or getattr(error, "code", None) == 1008
+            )
 
-        with client.websocket_connect("/ws/matches/demo?since=0") as websocket:
+        with client.websocket_connect(
+            "/ws/matches/demo?since=0"
+        ) as websocket:
             websocket.send_text("not-json")
-            assert websocket.receive_json()["detail"] == "malformed message"
+
+            assert (
+                websocket.receive_json()["detail"]
+                == "malformed message"
+            )
+
             websocket.send_json({"type": "ping"})
+
             assert websocket.receive_json()["type"] == "pong"
+
     app.dependency_overrides.clear()
 
 
 def test_websocket_disconnect_unsubscribes_client() -> None:
     hub = FakeHub([])
+
     with _client_for_hub(hub) as client:
-        with client.websocket_connect("/ws/matches/demo?since=0"):
-            pass
+        with client.websocket_connect(
+            "/ws/matches/demo?since=0"
+        ) as websocket:
+            # Confirm the server has entered its receive loop.
+            websocket.send_json({"type": "ping"})
+            response = websocket.receive_json()
+            assert response["type"] == "pong"
+
     app.dependency_overrides.clear()
+
     assert hub.unsubscribed is True
     assert hub.unsubscribe_calls == 1
-
 
 def test_cleanup_unsubscribes_once_after_task_cancellation() -> None:
     hub = FakeHub([])
@@ -222,18 +392,29 @@ def test_cleanup_unsubscribes_once_after_task_cancellation() -> None:
     async def exercise() -> None:
         loop = asyncio.get_running_loop()
         subscription = DeliverySubscription("demo", loop)
+
         receive_task = asyncio.create_task(asyncio.sleep(10))
         queue_task = asyncio.create_task(subscription.queue.get())
+
         await _cleanup_subscription(
-            hub, subscription, receive_task, queue_task
+            hub,
+            subscription,
+            receive_task,
+            queue_task,
         )
+
         await _cleanup_subscription(
-            hub, subscription, receive_task, queue_task
+            hub,
+            subscription,
+            receive_task,
+            queue_task,
         )
+
         assert receive_task.cancelled()
         assert queue_task.cancelled()
 
     asyncio.run(exercise())
+
     assert hub.unsubscribe_calls == 1
 
 
@@ -244,43 +425,201 @@ def test_cleanup_unsubscribes_once_after_queue_overflow() -> None:
         loop = asyncio.get_running_loop()
         subscription = DeliverySubscription("demo", loop)
         subscription.closed = True
-        await _cleanup_subscription(hub, subscription, None, None)
-        await _cleanup_subscription(hub, subscription, None, None)
+
+        await _cleanup_subscription(
+            hub,
+            subscription,
+            None,
+            None,
+        )
+
+        await _cleanup_subscription(
+            hub,
+            subscription,
+            None,
+            None,
+        )
 
     asyncio.run(exercise())
+
     assert hub.unsubscribe_calls == 1
 
 
-def test_fifty_websocket_subscribers_receive_the_same_ordered_event(
-) -> None:
+def test_fifty_websocket_subscribers_receive_the_same_ordered_event() -> None:
     loop = asyncio.new_event_loop()
+
     try:
         subscriptions = [
-            DeliverySubscription("demo", loop) for _ in range(50)
+            DeliverySubscription("demo", loop)
+            for _ in range(50)
         ]
+
         for subscription in subscriptions:
             subscription.enqueue(_ball_event(1))
+
         assert [
             subscription.queue.get_nowait()["seq"]
             for subscription in subscriptions
         ] == [1] * 50
+
     finally:
         loop.close()
 
 
 def test_bounded_subscription_queue_marks_overflow() -> None:
     loop = asyncio.new_event_loop()
+
     try:
         subscription = DeliverySubscription("demo", loop)
         subscription.queue = asyncio.Queue(maxsize=1)
+
         subscription.enqueue(_ball_event(1))
         subscription.enqueue(_ball_event(2))
+
         assert subscription.closed is True
         assert subscription.queue.get_nowait() is QUEUE_OVERFLOW
+
     finally:
         loop.close()
 
 
 def test_listener_uses_a_dedicated_thread() -> None:
-    listener = DeliveryNotificationListener(lambda _payload: None, lambda: None)
+    listener = DeliveryNotificationListener(
+        lambda _payload: None,
+        lambda: None,
+    )
+
     assert listener._thread is None
+
+
+# ============================================================
+# NEW CHAT WEBSOCKET TESTS
+# ============================================================
+
+
+def test_websocket_loads_history_and_delivers_live_chat() -> None:
+    hub = FakeHub(
+        [],
+        [_chat_event(1)],
+    )
+
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect(
+            "/ws?matchId=demo&since=0"
+        ) as websocket:
+            history = websocket.receive_json()
+
+            assert history["type"] == "chat"
+            assert history["message_id"] == 1
+
+            hub.emit_chat(_chat_event(2))
+
+            live = websocket.receive_json()
+
+            assert live["type"] == "chat"
+            assert live["message_id"] == 2
+
+    app.dependency_overrides.clear()
+
+
+def test_websocket_sends_chat_to_multiple_subscribers() -> None:
+    hub = FakeHub([])
+
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect(
+            "/ws?matchId=demo"
+        ) as first:
+            with client.websocket_connect(
+                "/ws?matchId=demo"
+            ) as second:
+                hub.emit_chat(_chat_event(1))
+
+                assert first.receive_json()["message_id"] == 1
+                assert second.receive_json()["message_id"] == 1
+
+    app.dependency_overrides.clear()
+
+
+def test_chat_reconnect_recovers_missed_messages() -> None:
+    hub = FakeHub([])
+
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect(
+            "/ws?matchId=demo"
+        ):
+            pass
+
+        hub.chat_history.append(_chat_event(1))
+
+        with client.websocket_connect(
+            "/ws?matchId=demo"
+        ) as websocket:
+            recovered = websocket.receive_json()
+
+            assert recovered["type"] == "chat"
+            assert recovered["message_id"] == 1
+
+    app.dependency_overrides.clear()
+
+
+def test_chat_history_and_live_queue_suppress_duplicates() -> None:
+    hub = FakeHub(
+        [],
+        [_chat_event(1)],
+    )
+
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect(
+            "/ws?matchId=demo"
+        ) as websocket:
+            assert websocket.receive_json()["message_id"] == 1
+
+            hub.emit_chat(_chat_event(1))
+            hub.emit_chat(_chat_event(2))
+
+            next_message = websocket.receive_json()
+
+            assert next_message["message_id"] == 2
+
+    app.dependency_overrides.clear()
+
+
+def test_chat_and_ball_ids_use_independent_sequences() -> None:
+    hub = FakeHub([_ball_event(1)])
+
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect(
+            "/ws?matchId=demo"
+        ) as websocket:
+            ball = websocket.receive_json()
+
+            assert ball["type"] == "ball"
+            assert ball["seq"] == 1
+
+            hub.emit_chat(_chat_event(1))
+
+            chat = websocket.receive_json()
+
+            assert chat["type"] == "chat"
+            assert chat["message_id"] == 1
+
+    app.dependency_overrides.clear()
+
+
+def test_chat_subscription_ignores_other_matches() -> None:
+    loop = asyncio.new_event_loop()
+
+    try:
+        subscription = DeliverySubscription("demo", loop)
+
+        subscription.enqueue_chat(
+            _chat_event(
+                1,
+                match_id="another-match",
+            )
+        )
+
+        assert subscription.chat_queue.empty()
+
+    finally:
+        loop.close()
