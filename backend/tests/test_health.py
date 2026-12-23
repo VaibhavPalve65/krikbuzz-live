@@ -3,7 +3,19 @@ from sqlalchemy import CheckConstraint, ForeignKeyConstraint, UniqueConstraint
 
 from app.main import app
 from app.db.base import Base
-from app.db.models import Ball, ChatMessage, Innings, Match, Player, Prediction, User
+from app.db.models import (
+    Ball,
+    BallCommentary,
+    ChatMessage,
+    Innings,
+    Match,
+    MatchCommentaryCursor,
+    MatchQuestion,
+    MatchQuestionAttempt,
+    Player,
+    Prediction,
+    User,
+)
 
 
 client = TestClient(app)
@@ -25,6 +37,10 @@ def test_all_models_are_registered_with_base_metadata() -> None:
         "balls",
         "predictions",
         "chat_messages",
+        "match_commentary_cursors",
+        "ball_commentary",
+        "match_questions",
+        "match_question_attempts",
     }
     assert {
         User.__tablename__,
@@ -34,6 +50,10 @@ def test_all_models_are_registered_with_base_metadata() -> None:
         Ball.__tablename__,
         Prediction.__tablename__,
         ChatMessage.__tablename__,
+        MatchCommentaryCursor.__tablename__,
+        BallCommentary.__tablename__,
+        MatchQuestion.__tablename__,
+        MatchQuestionAttempt.__tablename__,
     } == set(Base.metadata.tables)
 
 

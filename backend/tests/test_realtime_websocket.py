@@ -53,15 +53,45 @@ def _chat_event(
     }
 
 
+def _commentary_event(
+    publish_seq: int,
+    seq: int | None = None,
+    match_id: str = "demo",
+    text_value: str = "Four runs!",
+) -> dict[str, object]:
+    ball_seq = seq if seq is not None else publish_seq
+    return {
+        "type": "commentary",
+        "id": ball_seq,
+        "commentary_id": ball_seq,
+        "publish_seq": publish_seq,
+        "match_id": match_id,
+        "ball_id": ball_seq,
+        "seq": ball_seq,
+        "innings_id": 1,
+        "over_number": 0,
+        "delivery_number": ball_seq,
+        "status": "completed",
+        "text": text_value,
+        "model": "gemini-3.5-flash-lite",
+        "completed_at": "2026-01-01T00:00:00+00:00",
+        "created_at": "2026-01-01T00:00:00+00:00",
+    }
+
+
 class FakeHub:
     def __init__(
         self,
         history: list[dict[str, object]],
         chat_history: list[dict[str, object]] | None = None,
+        commentary_history: list[dict[str, object]] | None = None,
     ) -> None:
         self.history = history
         self.chat_history = (
             chat_history if chat_history is not None else []
+        )
+        self.commentary_history = (
+            commentary_history if commentary_history is not None else []
         )
         self.subscriptions: list[DeliverySubscription] = []
         self.unsubscribed = False
@@ -146,10 +176,45 @@ class FakeHub:
                 event,
             )
 
+    def load_recent_commentary(
+        self,
+        match_id: str,
+        limit: int = 50,
+    ) -> list[dict[str, object]]:
+        items = [
+            event
+            for event in self.commentary_history
+            if event["match_id"] == match_id
+        ]
+        items.sort(key=lambda event: int(event["publish_seq"]))
+        return items[-limit:]
+
+    def load_commentary_page(
+        self,
+        match_id: str,
+        after_publish_seq: int,
+        limit: int = 256,
+    ) -> list[dict[str, object]]:
+        items = [
+            event
+            for event in self.commentary_history
+            if event["match_id"] == match_id
+            and int(event["publish_seq"]) > after_publish_seq
+        ]
+        items.sort(key=lambda event: int(event["publish_seq"]))
+        return items[:limit]
+
     def emit_chat(self, event: dict[str, object]) -> None:
         for subscription in self.subscriptions:
             subscription.loop.call_soon_threadsafe(
                 subscription.enqueue_chat,
+                event,
+            )
+
+    def emit_commentary(self, event: dict[str, object]) -> None:
+        for subscription in self.subscriptions:
+            subscription.loop.call_soon_threadsafe(
+                subscription.enqueue_commentary,
                 event,
             )
 
@@ -623,3 +688,121 @@ def test_chat_subscription_ignores_other_matches() -> None:
 
     finally:
         loop.close()
+
+
+# ============================================================
+# COMMENTARY WEBSOCKET TESTS
+# ============================================================
+
+
+def test_websocket_loads_commentary_history_and_delivers_live_events() -> None:
+    hub = FakeHub([], commentary_history=[_commentary_event(publish_seq=1, seq=2)])
+
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect("/ws?matchId=demo&since=0") as websocket:
+            history = websocket.receive_json()
+            assert history["type"] == "commentary"
+            assert history["publish_seq"] == 1
+            assert history["seq"] == 2
+
+            # Out-of-order completion: ball 1 finishes after ball 2 -> publish_seq=2
+            hub.emit_commentary(_commentary_event(publish_seq=2, seq=1))
+            live = websocket.receive_json()
+            assert live["type"] == "commentary"
+            assert live["publish_seq"] == 2
+            assert live["seq"] == 1
+
+    app.dependency_overrides.clear()
+
+
+def test_commentary_reconnect_replays_strictly_by_publish_seq() -> None:
+    hub = FakeHub(
+        [],
+        commentary_history=[
+            _commentary_event(publish_seq=1, seq=3),
+            _commentary_event(publish_seq=2, seq=1),
+            _commentary_event(publish_seq=3, seq=2),
+        ],
+    )
+
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect(
+            "/ws?matchId=demo&since=0&commentarySince=1"
+        ) as websocket:
+            first = websocket.receive_json()
+            second = websocket.receive_json()
+            assert (first["publish_seq"], first["seq"]) == (2, 1)
+            assert (second["publish_seq"], second["seq"]) == (3, 2)
+
+    app.dependency_overrides.clear()
+
+
+def test_commentary_reconcile_and_duplicate_suppression() -> None:
+    hub = FakeHub([], commentary_history=[_commentary_event(publish_seq=1, seq=1)])
+
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect("/ws?matchId=demo&since=0") as websocket:
+            assert websocket.receive_json()["publish_seq"] == 1
+
+            # Duplicate publish_seq is dropped
+            hub.emit_commentary(_commentary_event(publish_seq=1, seq=1))
+            hub.emit_commentary(_commentary_event(publish_seq=2, seq=3))
+            assert websocket.receive_json()["publish_seq"] == 2
+
+            # Missed event recovered on RECONCILE
+            hub.commentary_history.append(_commentary_event(publish_seq=3, seq=2))
+            assert hub.subscription is not None
+            hub.subscription.loop.call_soon_threadsafe(
+                hub.subscription.request_reconcile
+            )
+            recovered = websocket.receive_json()
+            assert recovered["type"] == "commentary"
+            assert (recovered["publish_seq"], recovered["seq"]) == (3, 2)
+
+    app.dependency_overrides.clear()
+
+
+def test_commentary_rejects_invalid_cursor_and_isolates_matches() -> None:
+    hub = FakeHub([])
+    app.dependency_overrides[get_realtime_hub] = lambda: hub
+    with TestClient(app) as client:
+        for url in (
+            "/ws?matchId=demo&commentarySince=-1",
+            "/ws?matchId=demo&commentarySince=bad",
+        ):
+            try:
+                with client.websocket_connect(url):
+                    raise AssertionError("invalid commentarySince accepted")
+            except Exception as error:
+                assert "1008" in str(error) or getattr(error, "code", None) == 1008
+    app.dependency_overrides.clear()
+
+    loop = asyncio.new_event_loop()
+    try:
+        subscription = DeliverySubscription("demo", loop)
+        subscription.enqueue_commentary(
+            _commentary_event(publish_seq=1, match_id="other-match")
+        )
+        assert subscription.commentary_queue.empty()
+    finally:
+        loop.close()
+
+
+def test_commentary_sends_to_multiple_subscribers_and_independent_sequences() -> None:
+    hub = FakeHub([_ball_event(1)])
+
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect("/ws?matchId=demo&since=0") as first:
+            with client.websocket_connect("/ws?matchId=demo&since=0") as second:
+                assert first.receive_json()["type"] == "ball"
+                assert second.receive_json()["type"] == "ball"
+
+                hub.emit_chat(_chat_event(1))
+                hub.emit_commentary(_commentary_event(publish_seq=1, seq=1))
+
+                first_events = {first.receive_json()["type"], first.receive_json()["type"]}
+                second_events = {second.receive_json()["type"], second.receive_json()["type"]}
+                assert first_events == {"chat", "commentary"}
+                assert second_events == {"chat", "commentary"}
+
+    app.dependency_overrides.clear()

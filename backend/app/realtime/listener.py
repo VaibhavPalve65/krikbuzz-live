@@ -11,6 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.core.config import DATABASE_URL
 from app.realtime.events import (
     CHAT_NOTIFICATION_CHANNEL,
+    COMMENTARY_NOTIFICATION_CHANNEL,
     DELIVERY_NOTIFICATION_CHANNEL,
 )
 
@@ -80,6 +81,7 @@ class DeliveryNotificationListener:
                     self._connection = connection
                 connection.execute(f"LISTEN {DELIVERY_NOTIFICATION_CHANNEL}")
                 connection.execute(f"LISTEN {CHAT_NOTIFICATION_CHANNEL}")
+                connection.execute(f"LISTEN {COMMENTARY_NOTIFICATION_CHANNEL}")
                 self._on_reconnect()
                 # psycopg's notifies() generator ends normally when its
                 # timeout expires. Re-enter it on the same connection so an

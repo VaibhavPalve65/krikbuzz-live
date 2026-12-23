@@ -5,11 +5,12 @@ import json
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.db.models import Ball, ChatMessage
+from app.db.models import Ball, BallCommentary, ChatMessage
 
 
 DELIVERY_NOTIFICATION_CHANNEL = "krikbuzz_ball_events"
 CHAT_NOTIFICATION_CHANNEL = "krikbuzz_chat_events"
+COMMENTARY_NOTIFICATION_CHANNEL = "krikbuzz_commentary_events"
 
 
 def ball_event(ball: Ball) -> dict[str, object]:
@@ -84,4 +85,54 @@ def publish_chat_notification(session: Session, message: ChatMessage) -> None:
     session.execute(
         text("SELECT pg_notify(:channel, :payload)"),
         {"channel": CHAT_NOTIFICATION_CHANNEL, "payload": payload},
+    )
+
+
+def commentary_event(commentary: BallCommentary) -> dict[str, object]:
+    """Serialize a completed ball commentary row for HTTP and WebSocket delivery."""
+    ball = commentary.ball
+    return {
+        "type": "commentary",
+        "id": commentary.id,
+        "commentary_id": commentary.id,
+        "publish_seq": commentary.publish_seq,
+        "match_id": commentary.match_id,
+        "ball_id": commentary.ball_id,
+        "seq": commentary.seq,
+        "innings_id": ball.innings_id,
+        "over_number": ball.over_number,
+        "delivery_number": ball.delivery_number,
+        "status": commentary.status,
+        "text": commentary.text,
+        "model": commentary.model,
+        "completed_at": (
+            commentary.completed_at.isoformat()
+            if commentary.completed_at is not None
+            else None
+        ),
+        "created_at": commentary.created_at.isoformat(),
+    }
+
+
+def publish_commentary_notification(
+    session: Session, commentary: BallCommentary
+) -> None:
+    """Queue a transactional notification for completed commentary."""
+    bind = session.get_bind()
+    if bind.dialect.name != "postgresql":
+        return
+    if commentary.publish_seq is None:
+        return
+    payload = json.dumps(
+        {
+            "commentary_id": commentary.id,
+            "match_id": commentary.match_id,
+            "seq": commentary.seq,
+            "publish_seq": commentary.publish_seq,
+        },
+        separators=(",", ":"),
+    )
+    session.execute(
+        text("SELECT pg_notify(:channel, :payload)"),
+        {"channel": COMMENTARY_NOTIFICATION_CHANNEL, "payload": payload},
     )

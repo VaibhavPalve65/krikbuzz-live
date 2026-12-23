@@ -30,6 +30,19 @@ def _parse_since(websocket: WebSocket) -> int | None:
     return since if since >= 0 else None
 
 
+def _parse_commentary_since(websocket: WebSocket) -> tuple[bool, int | None]:
+    raw_value = websocket.query_params.get("commentarySince")
+    if raw_value is None:
+        return True, None
+    try:
+        cursor = int(raw_value)
+    except (TypeError, ValueError):
+        return False, None
+    if cursor < 0:
+        return False, None
+    return True, cursor
+
+
 async def _send_ordered(
     websocket: WebSocket,
     hub: DeliveryHub,
@@ -79,6 +92,7 @@ async def _cleanup_subscription(
     receive_task: asyncio.Task[object] | None,
     queue_task: asyncio.Task[object] | None,
     chat_task: asyncio.Task[object] | None = None,
+    commentary_task: asyncio.Task[object] | None = None,
 ) -> None:
     """Cancel pending tasks and always unsubscribe exactly once."""
     if subscription.cleanup_complete:
@@ -88,7 +102,7 @@ async def _cleanup_subscription(
 
     tasks = [
         task
-        for task in (receive_task, queue_task, chat_task)
+        for task in (receive_task, queue_task, chat_task, commentary_task)
         if task is not None
     ]
 
@@ -99,16 +113,10 @@ async def _cleanup_subscription(
     try:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+    except asyncio.CancelledError:
+        pass
     finally:
-        unsubscribe_task = asyncio.create_task(
-            asyncio.to_thread(hub.unsubscribe, subscription)
-        )
-
-        try:
-            await asyncio.shield(unsubscribe_task)
-        except asyncio.CancelledError:
-            await unsubscribe_task
-            raise
+        hub.unsubscribe(subscription)
 
 async def _send_ball(
     websocket: WebSocket, event: dict[str, object]
@@ -120,6 +128,64 @@ async def _send_ball(
 
 async def _send_chat(websocket: WebSocket, event: dict[str, object]) -> None:
     await websocket.send_json(dict(event))
+
+
+async def _send_commentary(
+    websocket: WebSocket, event: dict[str, object]
+) -> None:
+    await websocket.send_json(dict(event))
+
+
+async def _load_initial_commentary(
+    websocket: WebSocket,
+    hub: DeliveryHub,
+    match_id: str,
+    subscription: DeliverySubscription,
+    commentary_since: int | None,
+) -> None:
+    if commentary_since is not None:
+        subscription.mark_commentary_sent(commentary_since)
+        await _replay_commentary_history(
+            websocket, hub, match_id, subscription
+        )
+        return
+    loader = getattr(hub, "load_recent_commentary", None)
+    if loader is None:
+        return
+    events = await asyncio.to_thread(loader, match_id)
+    for event in events:
+        raw_publish_seq = event.get("publish_seq")
+        if raw_publish_seq is None:
+            continue
+        publish_seq = int(raw_publish_seq)
+        if publish_seq > subscription.last_commentary_publish_seq:
+            await _send_commentary(websocket, event)
+            subscription.mark_commentary_sent(publish_seq)
+
+
+async def _replay_commentary_history(
+    websocket: WebSocket,
+    hub: DeliveryHub,
+    match_id: str,
+    subscription: DeliverySubscription,
+) -> None:
+    loader = getattr(hub, "load_commentary_page", None)
+    if loader is None:
+        return
+    while True:
+        page = await asyncio.to_thread(
+            loader, match_id, subscription.last_commentary_publish_seq
+        )
+        for event in page:
+            raw_publish_seq = event.get("publish_seq")
+            if raw_publish_seq is None:
+                continue
+            publish_seq = int(raw_publish_seq)
+            if publish_seq > subscription.last_commentary_publish_seq:
+                await _send_commentary(websocket, event)
+                subscription.mark_commentary_sent(publish_seq)
+        if len(page) < HISTORY_PAGE_SIZE:
+            return
 
 
 async def _load_recent_chat(
@@ -166,6 +232,7 @@ async def _serve_match_websocket(
     match_id: str,
     since: int,
     hub: DeliveryHub,
+    commentary_since: int | None = None,
 ) -> None:
     try:
         exists = await asyncio.to_thread(hub.match_exists, match_id)
@@ -183,26 +250,34 @@ async def _serve_match_websocket(
     )
     queue_task: asyncio.Task[object] | None = None
     chat_task: asyncio.Task[object] | None = None
+    commentary_task: asyncio.Task[object] | None = None
     cursor = since
     try:
         cursor = await _replay_history(
             websocket, hub, match_id, subscription, cursor
         )
         await _load_recent_chat(websocket, hub, match_id, subscription)
+        await _load_initial_commentary(
+            websocket, hub, match_id, subscription, commentary_since
+        )
 
         while True:
             queue_task = asyncio.create_task(subscription.queue.get())
             chat_task = asyncio.create_task(subscription.chat_queue.get())
+            commentary_task = asyncio.create_task(
+                subscription.commentary_queue.get()
+            )
             done, pending = await asyncio.wait(
-                {queue_task, chat_task, receive_task},
+                {queue_task, chat_task, commentary_task, receive_task},
                 timeout=HEARTBEAT_SECONDS,
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            queue_tasks = (queue_task, chat_task, commentary_task)
             for task in pending:
-                if task in (queue_task, chat_task):
+                if task in queue_tasks:
                     task.cancel()
             pending_queue_tasks = [
-                task for task in pending if task in (queue_task, chat_task)
+                task for task in pending if task in queue_tasks
             ]
             if pending_queue_tasks:
                 await asyncio.gather(
@@ -275,6 +350,9 @@ async def _serve_match_websocket(
                     await _replay_chat_history(
                         websocket, hub, match_id, subscription
                     )
+                    await _replay_commentary_history(
+                        websocket, hub, match_id, subscription
+                    )
                     continue
                 cursor = await _send_ordered(
                     websocket, hub, match_id, subscription, event, cursor
@@ -295,17 +373,51 @@ async def _serve_match_websocket(
                     await _replay_chat_history(
                         websocket, hub, match_id, subscription
                     )
+                    await _replay_commentary_history(
+                        websocket, hub, match_id, subscription
+                    )
                     continue
                 message_id = int(event["message_id"])
 
                 if message_id > subscription.last_chat_id:
                     await _send_chat(websocket, event)
                     subscription.mark_chat_sent(message_id)
-    except WebSocketDisconnect:
+
+            if commentary_task in done:
+                event = commentary_task.result()
+                if event is QUEUE_OVERFLOW:
+                    await websocket.close(
+                        code=1013, reason="commentary queue overflow"
+                    )
+                    return
+                if event is RECONCILE:
+                    subscription.begin_reconcile()
+                    cursor = await _replay_history(
+                        websocket, hub, match_id, subscription, cursor
+                    )
+                    await _replay_chat_history(
+                        websocket, hub, match_id, subscription
+                    )
+                    await _replay_commentary_history(
+                        websocket, hub, match_id, subscription
+                    )
+                    continue
+                raw_publish_seq = event.get("publish_seq")
+                if raw_publish_seq is not None:
+                    publish_seq = int(raw_publish_seq)
+                    if publish_seq > subscription.last_commentary_publish_seq:
+                        await _send_commentary(websocket, event)
+                        subscription.mark_commentary_sent(publish_seq)
+    except (WebSocketDisconnect, asyncio.CancelledError):
         return
     finally:
         await _cleanup_subscription(
-            hub, subscription, receive_task, queue_task, chat_task
+            hub,
+            subscription,
+            receive_task,
+            queue_task,
+            chat_task,
+            commentary_task,
         )
 
 
@@ -316,10 +428,13 @@ async def match_websocket_query(
 ) -> None:
     match_id = websocket.query_params.get("matchId")
     since = _parse_since(websocket)
-    if not match_id or since is None:
+    commentary_ok, commentary_since = _parse_commentary_since(websocket)
+    if not match_id or since is None or not commentary_ok:
         await websocket.close(code=1008, reason="invalid matchId or since")
         return
-    await _serve_match_websocket(websocket, match_id, since, hub)
+    await _serve_match_websocket(
+        websocket, match_id, since, hub, commentary_since=commentary_since
+    )
 
 
 @router.websocket("/ws/matches/{match_id}")
@@ -329,7 +444,10 @@ async def match_websocket_alias(
     hub: DeliveryHub = Depends(get_realtime_hub),
 ) -> None:
     since = _parse_since(websocket)
-    if since is None:
+    commentary_ok, commentary_since = _parse_commentary_since(websocket)
+    if since is None or not commentary_ok:
         await websocket.close(code=1008, reason="since must be non-negative")
         return
-    await _serve_match_websocket(websocket, match_id, since, hub)
+    await _serve_match_websocket(
+        websocket, match_id, since, hub, commentary_since=commentary_since
+    )

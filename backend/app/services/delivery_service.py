@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from app.db.models import Ball, Innings, Match, Player
 from app.domain.cricket.scoring import Delivery, InningsScore, validate_delivery
 from app.realtime.events import publish_ball_notification
+from app.services.commentary_service import enqueue_ball_commentary
 from app.services.match_format import INNINGS_OVERS, MAX_LEGAL_BALLS, MAX_WICKETS
 from app.services.prediction_service import settle_over_predictions
 
@@ -151,6 +152,7 @@ def record_delivery(
     )
     session.add(ball)
     session.flush()
+    enqueue_ball_commentary(session, ball)
     publish_ball_notification(session, ball)
     _advance_match_lifecycle(session, match, innings)
     settle_over_predictions(

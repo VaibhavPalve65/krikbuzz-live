@@ -4,6 +4,9 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -44,6 +47,9 @@ class User(Base):
     chat_messages: Mapped[list[ChatMessage]] = relationship(
         back_populates="user"
     )
+    questions: Mapped[list[MatchQuestion]] = relationship(
+        back_populates="user"
+    )
 
 
 class Match(Base):
@@ -69,6 +75,15 @@ class Match(Base):
         back_populates="match", cascade="all, delete-orphan"
     )
     chat_messages: Mapped[list[ChatMessage]] = relationship(
+        back_populates="match", cascade="all, delete-orphan"
+    )
+    commentary: Mapped[list[BallCommentary]] = relationship(
+        back_populates="match", cascade="all, delete-orphan"
+    )
+    commentary_cursor: Mapped[MatchCommentaryCursor | None] = relationship(
+        back_populates="match", cascade="all, delete-orphan", uselist=False
+    )
+    questions: Mapped[list[MatchQuestion]] = relationship(
         back_populates="match", cascade="all, delete-orphan"
     )
 
@@ -168,6 +183,7 @@ class Ball(Base):
             ondelete="RESTRICT",
             name="fk_balls_match_dismissed_player",
         ),
+        UniqueConstraint("match_id", "id", name="uq_balls_match_id_id"),
         UniqueConstraint("match_id", "seq", name="uq_balls_match_seq"),
         CheckConstraint(
             "batter_runs >= 0 AND extra_runs >= 0 AND total_runs >= 0",
@@ -227,6 +243,12 @@ class Ball(Base):
         back_populates="dismissed_balls",
         foreign_keys=[match_id, dismissed_player_id],
         viewonly=True,
+    )
+    commentary: Mapped[BallCommentary | None] = relationship(
+        back_populates="ball",
+        cascade="all, delete-orphan",
+        foreign_keys="BallCommentary.ball_id",
+        uselist=False,
     )
 
 
@@ -305,3 +327,175 @@ class ChatMessage(Base):
 
     user: Mapped[User] = relationship(back_populates="chat_messages")
     match: Mapped[Match] = relationship(back_populates="chat_messages")
+
+
+class MatchCommentaryCursor(Base):
+    """Per-match transactional counter allocating commit-ordered publish_seq."""
+
+    __tablename__ = "match_commentary_cursors"
+    __table_args__ = (
+        CheckConstraint(
+            "last_publish_seq >= 0",
+            name="ck_match_commentary_cursors_last_publish_seq_non_negative",
+        ),
+    )
+
+    match_id: Mapped[str] = mapped_column(
+        ForeignKey("matches.id", ondelete="CASCADE"), primary_key=True
+    )
+    last_publish_seq: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+
+    match: Mapped[Match] = relationship(back_populates="commentary_cursor")
+
+
+class BallCommentary(Base):
+    __tablename__ = "ball_commentary"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["match_id", "ball_id"],
+            ["balls.match_id", "balls.id"],
+            ondelete="CASCADE",
+            name="fk_ball_commentary_match_ball",
+        ),
+        UniqueConstraint("ball_id", name="uq_ball_commentary_ball_id"),
+        UniqueConstraint("match_id", "seq", name="uq_ball_commentary_match_seq"),
+        UniqueConstraint(
+            "match_id",
+            "publish_seq",
+            name="uq_ball_commentary_match_publish_seq",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'completed', 'failed')",
+            name="ck_ball_commentary_status",
+        ),
+        CheckConstraint(
+            "attempts >= 0",
+            name="ck_ball_commentary_attempts_non_negative",
+        ),
+        CheckConstraint("seq > 0", name="ck_ball_commentary_seq_positive"),
+        CheckConstraint(
+            "publish_seq IS NULL OR publish_seq > 0",
+            name="ck_ball_commentary_publish_seq_positive",
+        ),
+        Index(
+            "ix_ball_commentary_status_next_attempt",
+            "status",
+            "next_attempt_at",
+        ),
+        Index(
+            "ix_ball_commentary_match_publish_seq",
+            "match_id",
+            "publish_seq",
+        ),
+        Index(
+            "ix_ball_commentary_match_seq",
+            "match_id",
+            "seq",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    match_id: Mapped[str] = mapped_column(
+        ForeignKey("matches.id", ondelete="CASCADE"), nullable=False
+    )
+    ball_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending", server_default="pending"
+    )
+    text: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    publish_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    locked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    lease_token: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    match: Mapped[Match] = relationship(back_populates="commentary")
+    ball: Mapped[Ball] = relationship(
+        back_populates="commentary", foreign_keys=[ball_id]
+    )
+
+
+class MatchQuestion(Base):
+    __tablename__ = "match_questions"
+    __table_args__ = (
+        CheckConstraint(
+            "snapshot_seq >= 0",
+            name="ck_match_questions_snapshot_seq_non_negative",
+        ),
+        Index(
+            "ix_match_questions_user_created_at",
+            "user_id",
+            "created_at",
+        ),
+        Index(
+            "ix_match_questions_match_id_created_at",
+            "match_id",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    match_id: Mapped[str] = mapped_column(
+        ForeignKey("matches.id", ondelete="CASCADE"), nullable=False
+    )
+    question: Mapped[str] = mapped_column(String(500), nullable=False)
+    answer: Mapped[str] = mapped_column(String(4000), nullable=False)
+    grounded: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    snapshot_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    citations: Mapped[list[dict[str, str]]] = mapped_column(JSON, nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    user: Mapped[User] = relationship(back_populates="questions")
+    match: Mapped[Match] = relationship(back_populates="questions")
+
+
+class MatchQuestionAttempt(Base):
+    """Durable Ask Match rate-limit attempt log, independent of answer success."""
+
+    __tablename__ = "match_question_attempts"
+    __table_args__ = (
+        Index(
+            "ix_match_question_attempts_user_created_at",
+            "user_id",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    match_id: Mapped[str] = mapped_column(
+        ForeignKey("matches.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

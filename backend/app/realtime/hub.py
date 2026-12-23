@@ -7,8 +7,14 @@ from dataclasses import dataclass, field
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session, joinedload, sessionmaker
 
-from app.db.models import Ball, ChatMessage, Match
-from app.realtime.events import CHAT_NOTIFICATION_CHANNEL, ball_event, chat_event
+from app.db.models import Ball, BallCommentary, ChatMessage, Match
+from app.realtime.events import (
+    CHAT_NOTIFICATION_CHANNEL,
+    COMMENTARY_NOTIFICATION_CHANNEL,
+    ball_event,
+    chat_event,
+    commentary_event,
+)
 from app.realtime.listener import DeliveryNotificationListener
 
 
@@ -32,6 +38,11 @@ class DeliverySubscription:
     )
     last_chat_id: int = 0
     last_queued_chat_id: int = 0
+    commentary_queue: asyncio.Queue[object] = field(
+        default_factory=lambda: asyncio.Queue(maxsize=QUEUE_SIZE)
+    )
+    last_commentary_publish_seq: int = 0
+    last_queued_commentary_publish_seq: int = 0
     reconcile_pending: bool = False
     closed: bool = False
     cleanup_complete: bool = False
@@ -70,6 +81,24 @@ class DeliverySubscription:
         self.last_queued_chat_id = message_id
         self.chat_queue.put_nowait(event)
 
+    def enqueue_commentary(self, event: dict[str, object]) -> None:
+        if self.closed or self.reconcile_pending or event["match_id"] != self.match_id:
+            return
+        raw_publish_seq = event.get("publish_seq")
+        if raw_publish_seq is None:
+            return
+        publish_seq = int(raw_publish_seq)
+        if publish_seq <= self.last_queued_commentary_publish_seq:
+            return
+        if self.commentary_queue.full():
+            self.closed = True
+            while not self.commentary_queue.empty():
+                self.commentary_queue.get_nowait()
+            self.commentary_queue.put_nowait(QUEUE_OVERFLOW)
+            return
+        self.last_queued_commentary_publish_seq = publish_seq
+        self.commentary_queue.put_nowait(event)
+
     def mark_sent(self, sequence: int) -> None:
         self.last_sent_seq = max(self.last_sent_seq, sequence)
         self.last_queued_seq = max(self.last_queued_seq, sequence)
@@ -77,6 +106,14 @@ class DeliverySubscription:
     def mark_chat_sent(self, message_id: int) -> None:
         self.last_chat_id = max(self.last_chat_id, message_id)
         self.last_queued_chat_id = max(self.last_queued_chat_id, message_id)
+
+    def mark_commentary_sent(self, publish_seq: int) -> None:
+        self.last_commentary_publish_seq = max(
+            self.last_commentary_publish_seq, publish_seq
+        )
+        self.last_queued_commentary_publish_seq = max(
+            self.last_queued_commentary_publish_seq, publish_seq
+        )
 
     def request_reconcile(self) -> None:
         if self.closed:
@@ -87,12 +124,15 @@ class DeliverySubscription:
             self.queue.get_nowait()
         while not self.chat_queue.empty():
             self.chat_queue.get_nowait()
+        while not self.commentary_queue.empty():
+            self.commentary_queue.get_nowait()
         self.queue.put_nowait(RECONCILE)
 
     def begin_reconcile(self) -> None:
         self.reconcile_pending = False
         self.last_queued_seq = self.last_sent_seq
         self.last_queued_chat_id = self.last_chat_id
+        self.last_queued_commentary_publish_seq = self.last_commentary_publish_seq
 
 
 class DeliveryHub:
@@ -151,8 +191,12 @@ class DeliveryHub:
             return [ball_event(ball) for ball in balls]
 
     def _handle_notification(self, payload: dict[str, object]) -> None:
-        if payload.get("_channel") == CHAT_NOTIFICATION_CHANNEL:
+        channel = payload.get("_channel")
+        if channel == CHAT_NOTIFICATION_CHANNEL:
             self._handle_chat_notification(payload)
+            return
+        if channel == COMMENTARY_NOTIFICATION_CHANNEL:
+            self._handle_commentary_notification(payload)
             return
         match_id = payload.get("match_id")
         sequence = payload.get("seq")
@@ -187,6 +231,26 @@ class DeliveryHub:
                 return
             self.publish_chat(chat_event(message))
 
+    def _handle_commentary_notification(self, payload: dict[str, object]) -> None:
+        match_id = payload.get("match_id")
+        commentary_id = payload.get("commentary_id")
+        if not isinstance(match_id, str) or not isinstance(commentary_id, int):
+            return
+        with sessionmaker(bind=self.engine)() as session:
+            commentary = session.scalar(
+                select(BallCommentary)
+                .options(joinedload(BallCommentary.ball))
+                .where(
+                    BallCommentary.match_id == match_id,
+                    BallCommentary.id == commentary_id,
+                    BallCommentary.status == "completed",
+                    BallCommentary.publish_seq.is_not(None),
+                )
+            )
+            if commentary is None:
+                return
+            self.publish_commentary(commentary_event(commentary))
+
     def _reconcile(self) -> None:
         with self._lock:
             subscriptions = tuple(self._subscriptions)
@@ -210,6 +274,49 @@ class DeliveryHub:
             subscription.loop.call_soon_threadsafe(
                 subscription.enqueue_chat, event
             )
+
+    def publish_commentary(self, event: dict[str, object]) -> None:
+        with self._lock:
+            subscriptions = tuple(self._subscriptions)
+        for subscription in subscriptions:
+            subscription.loop.call_soon_threadsafe(
+                subscription.enqueue_commentary, event
+            )
+
+    def load_commentary_page(
+        self, match_id: str, after_publish_seq: int, limit: int = HISTORY_PAGE_SIZE
+    ) -> list[dict[str, object]]:
+        with sessionmaker(bind=self.engine)() as session:
+            rows = session.scalars(
+                select(BallCommentary)
+                .options(joinedload(BallCommentary.ball))
+                .where(
+                    BallCommentary.match_id == match_id,
+                    BallCommentary.status == "completed",
+                    BallCommentary.publish_seq.is_not(None),
+                    BallCommentary.publish_seq > after_publish_seq,
+                )
+                .order_by(BallCommentary.publish_seq.asc())
+                .limit(limit)
+            ).all()
+            return [commentary_event(row) for row in rows]
+
+    def load_recent_commentary(
+        self, match_id: str, limit: int = 50
+    ) -> list[dict[str, object]]:
+        with sessionmaker(bind=self.engine)() as session:
+            rows = session.scalars(
+                select(BallCommentary)
+                .options(joinedload(BallCommentary.ball))
+                .where(
+                    BallCommentary.match_id == match_id,
+                    BallCommentary.status == "completed",
+                    BallCommentary.publish_seq.is_not(None),
+                )
+                .order_by(BallCommentary.publish_seq.desc())
+                .limit(limit)
+            ).all()
+            return [commentary_event(row) for row in reversed(rows)]
 
     def load_chat_page(
         self, match_id: str, after_id: int, limit: int = HISTORY_PAGE_SIZE
