@@ -1,3 +1,4 @@
+import { resolveApiUrl } from './config'
 import type {
   AskMatchResponse,
   AuthResponse,
@@ -66,7 +67,8 @@ async function apiRequest<T>(
 
   let response: Response
   try {
-    response = await fetch(path, {
+    const url = resolveApiUrl(path)
+    response = await fetch(url, {
       method: options.method ?? 'GET',
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,

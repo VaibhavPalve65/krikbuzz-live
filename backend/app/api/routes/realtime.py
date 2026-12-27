@@ -7,6 +7,8 @@ from fastapi import APIRouter, Depends, WebSocket
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.websockets import WebSocketDisconnect
 
+from app.core import config
+
 from app.realtime.hub import (
     HISTORY_PAGE_SIZE,
     RECONCILE,
@@ -421,11 +423,53 @@ async def _serve_match_websocket(
         )
 
 
+def _is_allowed_websocket_origin(websocket: WebSocket) -> bool:
+    """Validate browser Origin headers on WebSocket upgrades.
+
+    Non-browser clients omit the Origin header and are allowed. Browser clients
+    must match an explicit normalized entry in ``CORS_ORIGINS`` or connect
+    same-origin.
+    """
+    raw_origin = websocket.headers.get("origin")
+    if raw_origin is None:
+        return True
+
+    normalized_origin = config.normalize_origin(raw_origin)
+    if normalized_origin is None:
+        return False
+
+    if normalized_origin in config.CORS_ORIGINS:
+        return True
+
+    host_header = websocket.headers.get("host", "").strip()
+    if not host_header:
+        return False
+
+    forwarded_proto = (
+        websocket.headers.get("x-forwarded-proto", "")
+        .split(",", 1)[0]
+        .strip()
+        .lower()
+    )
+    request_scheme = forwarded_proto or websocket.url.scheme.lower()
+    expected_scheme = "https" if request_scheme in ("https", "wss") else "http"
+    normalized_request_origin = config.normalize_origin(
+        f"{expected_scheme}://{host_header}"
+    )
+    return (
+        normalized_request_origin is not None
+        and normalized_origin == normalized_request_origin
+    )
+
+
 @router.websocket("/ws")
 async def match_websocket_query(
     websocket: WebSocket,
     hub: DeliveryHub = Depends(get_realtime_hub),
 ) -> None:
+    if not _is_allowed_websocket_origin(websocket):
+        await websocket.close(code=1008, reason="origin not allowed")
+        return
     match_id = websocket.query_params.get("matchId")
     since = _parse_since(websocket)
     commentary_ok, commentary_since = _parse_commentary_since(websocket)
@@ -443,6 +487,9 @@ async def match_websocket_alias(
     match_id: str,
     hub: DeliveryHub = Depends(get_realtime_hub),
 ) -> None:
+    if not _is_allowed_websocket_origin(websocket):
+        await websocket.close(code=1008, reason="origin not allowed")
+        return
     since = _parse_since(websocket)
     commentary_ok, commentary_since = _parse_commentary_since(websocket)
     if since is None or not commentary_ok:

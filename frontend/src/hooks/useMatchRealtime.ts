@@ -4,6 +4,7 @@ import {
   createCommentaryPublishCursor,
   mergeCommentaryItems,
 } from '../lib/commentaryCursor'
+import { resolveWebSocketUrl } from '../lib/config'
 import { shouldRefreshScorecardOnBall } from '../lib/cricket'
 import type {
   BallRecord,
@@ -46,20 +47,6 @@ function mergeChat(
   }
   if (!changed && existing.length === byId.size) return existing
   return Array.from(byId.values()).sort((a, b) => a.id - b.id)
-}
-
-function buildWebSocketUrl(
-  matchId: string,
-  since: number,
-  commentarySince: number,
-): string {
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const params = new URLSearchParams({
-    matchId,
-    since: String(since),
-    commentarySince: String(commentarySince),
-  })
-  return `${protocol}//${window.location.host}/ws?${params.toString()}`
 }
 
 export interface MatchRealtimeState {
@@ -178,11 +165,22 @@ export function useMatchRealtime(
 
     const connectWs = () => {
       if (cancelled) return
-      const url = buildWebSocketUrl(
-        matchId,
-        lastBallSeqRef.current,
-        commentaryCursorRef.current.cursor,
-      )
+      let url: string
+      try {
+        url = resolveWebSocketUrl(
+          matchId,
+          lastBallSeqRef.current,
+          commentaryCursorRef.current.cursor,
+        )
+      } catch (err) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Invalid WebSocket configuration.',
+        )
+        setWsState('error')
+        return
+      }
       setWsState(reconnectAttempt > 0 ? 'reconnecting' : 'connecting')
       const ws = new WebSocket(url)
       socket = ws
