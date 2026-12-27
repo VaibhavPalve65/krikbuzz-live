@@ -128,27 +128,37 @@ The free Render instance can sleep after inactivity, so the first request after 
 ```text
 krikbuzz-live/
 │
+├── ARCHITECTURE.md
+├── README.md
+├── .gitignore
+│
+├── docs/
+│   └── screenshots/
+│       ├── 01-match-centre.png
+│       ├── 02-ask-match-grounded.png
+│       └── 03-predictions.png
+│
 ├── backend/
+│   ├── alembic/
 │   ├── app/
 │   │   ├── api/
 │   │   ├── core/
-│   │   ├── models/
-│   │   ├── schemas/
+│   │   ├── db/
+│   │   ├── domain/
+│   │   ├── realtime/
 │   │   ├── services/
+│   │   ├── main.py
 │   │   ├── worker.py
-│   │   └── main.py
-│   ├── migrations/
+│   │   └── commentary_worker.py
 │   ├── tests/
+│   ├── alembic.ini
 │   ├── requirements.txt
 │   └── .env.example
 │
-├── frontend/
-│   ├── src/
-│   ├── public/
-│   ├── package.json
-│   └── .env.example
-│
-└── README.md
+└── frontend/
+    ├── src/
+    ├── package.json
+    └── .env.example
 ```
 
 ## Local Development Setup
@@ -299,7 +309,92 @@ Try the deployed application:
 - **API Docs:** https://krikbuzz-live-api-ai61.onrender.com/docs
 - **Health Check:** https://krikbuzz-live-api-ai61.onrender.com/api/health
 
-The production demo has been manually tested for authentication, match data retrieval, AI commentary display, grounded Ask Match responses, chat persistence and cross-browser WebSocket chat delivery.
+The deployed application has been manually tested for authentication, match data retrieval, AI commentary display, grounded Ask Match responses, chat persistence and cross-browser WebSocket chat delivery.
+
+**Demo limitation:** The deployed application showcases a completed simulated India AI Open 2026 match. It is not connected to an external official live-cricket data provider. Predictions are closed because the demo match is completed.
+
+---
+
+## Evaluator Demo Access
+
+A dedicated test account is available for project evaluation.
+
+| Field | Value |
+|---|---|
+| Role | Fan |
+| Email | evaluator@krikbuzz.live |
+| Password | KrikbuzzDemo!2026 |
+
+This account has ordinary Fan permissions and is intended exclusively for evaluating the public demo. No administrator credentials are shared.
+
+---
+
+## Feature Status and Verification
+
+| Feature | Status |
+|---|---|
+| Match centre and scorecard | Working |
+| Ball-by-ball match simulation | Completed demo match verified |
+| Real-time WebSocket updates | Verified across two browsers |
+| AI-generated commentary | Displayed in deployed demo |
+| Grounded Ask Match | Successful match-grounded response verified |
+| Fan authentication | Signup and fresh login verified |
+| Fan chat | Persistence and cross-browser delivery verified |
+| Predictions and leaderboard | Available; submissions closed for completed match |
+| Responsive interface | Checked at desktop, tablet and mobile widths |
+
+---
+
+## AI Usage Log and Approach
+
+AI tools were used during both development and runtime application functionality.
+
+### Development tools
+
+| Tool | Usage |
+|---|---|
+| ChatGPT | Architecture planning, debugging assistance, implementation review and documentation support. |
+| Antigravity | AI-assisted coding, code navigation, refactoring and debugging. |
+| Google Gemini API | Runtime AI integration for cricket commentary and match-related questions. |
+
+AI-assisted suggestions and code changes were reviewed and integrated by the developer, with automated testing and manual verification used to validate the application.
+
+### Runtime AI integration
+
+**1. AI-generated commentary**
+
+Gemini generates contextual cricket commentary using persisted match information. Commentary processing runs asynchronously so AI response latency does not block the deterministic scoring workflow.
+
+**2. Ask Match**
+
+Fans can ask questions about the match. The backend provides relevant persisted match and innings context to Gemini and returns contextual answers with supporting references where available.
+
+**3. Deterministic scoring**
+
+Cricket scoring, innings progression and match results are managed by application logic. Gemini does not calculate or modify authoritative match scores.
+
+### Human review and validation
+
+Development involved reviewing AI-assisted suggestions, integrating changes into the application and validating important workflows through automated tests and manual browser testing.
+
+AI-generated commentary and answers are treated as assistive content, not guaranteed error-free or authoritative cricket records.
+
+---
+
+## Architecture Documentation
+
+For the detailed system architecture, refer to **[ARCHITECTURE.md](ARCHITECTURE.md)**.
+
+It covers:
+
+- High-level system architecture and component responsibilities.
+- Frontend, backend and database interactions.
+- Cricket scoring and match event data flow.
+- WebSocket communication and reconnection.
+- Gemini integration and grounded match context.
+- Authentication and security considerations.
+- Background worker lifecycle and engineering trade-offs.
+- Deployment architecture, limitations and future improvements.
 
 ---
 
