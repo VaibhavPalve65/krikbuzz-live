@@ -129,6 +129,16 @@ def parse_cors_origins(raw_value: str | None) -> tuple[str, ...]:
 CORS_ORIGINS: tuple[str, ...] = parse_cors_origins(os.getenv("CORS_ORIGINS"))
 
 
+def parse_bool_flag(raw_value: str | None) -> bool:
+    """Return True only when an environment flag is explicitly 'true'."""
+    if raw_value is None:
+        return False
+    return raw_value.strip().lower() == "true"
+
+
+RUN_EMBEDDED_WORKERS: bool = parse_bool_flag(os.getenv("RUN_EMBEDDED_WORKERS"))
+
+
 JWT_SECRET_KEY, JWT_ACCESS_TOKEN_EXPIRE_MINUTES = validate_jwt_configuration(
     os.getenv("JWT_SECRET_KEY"),
     os.getenv("JWT_ACCESS_TOKEN_EXPIRE_MINUTES"),
