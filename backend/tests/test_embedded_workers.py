@@ -11,7 +11,10 @@ from app import main as main_module
 from app.core import config
 from app.core.config import parse_bool_flag
 from app.services import embedded_workers as embedded_workers_module
+from app.services import simulator as simulator_module
+from app.services.delivery_service import CompletedMatchError
 from app.services.embedded_workers import EmbeddedWorkersRuntime
+from app.services.simulator import CricketSimulator
 
 
 class _RecordingWorker:
@@ -912,3 +915,81 @@ def test_stop_waiting_on_startup_does_not_deadlock_when_factory_raises() -> None
     assert runtime._starting is False
     assert runtime.is_running is False
     assert runtime.started is False
+
+
+def test_embedded_simulator_completed_match_stays_idle_without_restarting(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from contextlib import contextmanager
+
+    caplog.set_level(logging.INFO)
+    lock_released = threading.Event()
+    comm_ready = threading.Event()
+    comm_stopped = threading.Event()
+    sim_factory_calls = 0
+    lock_acquisitions = 0
+
+    @contextmanager
+    def fake_lock(_engine):
+        nonlocal lock_acquisitions
+        lock_acquisitions += 1
+        try:
+            yield object()
+        finally:
+            lock_released.set()
+
+    def fake_run_locked(_self, _connection, _stop_event: threading.Event) -> None:
+        raise CompletedMatchError("match 'demo' is completed")
+
+    monkeypatch.setattr(simulator_module, "simulator_lock", fake_lock)
+    monkeypatch.setattr(CricketSimulator, "_run_locked", fake_run_locked)
+
+    def _sim_factory(eng):
+        nonlocal sim_factory_calls
+        sim_factory_calls += 1
+        return CricketSimulator(eng, interval_seconds=0.01)
+
+    class _HealthyCommentary:
+        def __init__(self, _engine) -> None:
+            pass
+
+        def run_forever(self, stop_event: threading.Event | None = None) -> None:
+            assert stop_event is not None
+            comm_ready.set()
+            stop_event.wait(timeout=2.0)
+            comm_stopped.set()
+
+    runtime = EmbeddedWorkersRuntime(
+        engine=None,  # type: ignore[arg-type]
+        simulator_factory=_sim_factory,
+        commentary_worker_factory=_HealthyCommentary,
+        shutdown_timeout_seconds=2.0,
+        initial_backoff_seconds=0.01,
+        max_backoff_seconds=0.05,
+    )
+
+    assert runtime.start() is True
+    assert comm_ready.wait(timeout=2.0)
+    assert lock_released.wait(timeout=2.0)
+    deadline = time.monotonic() + 2.0
+    while "Demo match has completed" not in caplog.text and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    # Wait longer than the restart backoff to prove no restarts occur.
+    time.sleep(0.08)
+
+    assert runtime.is_running is True
+    assert sim_factory_calls == 1
+    assert lock_acquisitions == 1
+    assert "Demo match has completed" in caplog.text
+    assert "unexpected exit" not in caplog.text
+    assert "restarting" not in caplog.text
+
+    runtime.stop()
+
+    assert comm_stopped.is_set() is True
+    assert runtime.is_running is False
+    assert runtime.started is False
+    assert sim_factory_calls == 1
+    assert "Embedded workers stopped" in caplog.text

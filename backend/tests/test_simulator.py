@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 from collections import Counter
 from contextlib import contextmanager
@@ -578,3 +579,97 @@ def test_dismissed_players_are_not_selected_again_in_an_innings(
         ).all()
         assert len({ball.batter_id for ball in balls}) == 2
         assert balls[0].batter_id != balls[1].batter_id
+
+
+def test_run_forever_waits_idle_after_completed_match_and_releases_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="app.services.simulator")
+    events: list[str] = []
+    lock_released = Event()
+    lock_acquisitions = 0
+
+    @contextmanager
+    def fake_lock(_engine):
+        nonlocal lock_acquisitions
+        lock_acquisitions += 1
+        events.append("lock:acquired")
+        try:
+            yield object()
+        finally:
+            events.append("lock:released")
+            lock_released.set()
+
+    def fake_run_locked(_self, _connection, _stop_event: Event) -> None:
+        events.append("run:completed")
+        raise CompletedMatchError("match 'demo' is completed")
+
+    monkeypatch.setattr(simulator_module, "simulator_lock", fake_lock)
+    monkeypatch.setattr(CricketSimulator, "_run_locked", fake_run_locked)
+
+    stop_event = Event()
+    simulator = CricketSimulator(object(), interval_seconds=0.01)  # type: ignore[arg-type]
+    thread = Thread(target=simulator.run_forever, args=(stop_event,), daemon=True)
+    thread.start()
+
+    assert lock_released.wait(timeout=2.0)
+    deadline = monotonic() + 2.0
+    while "Demo match has completed" not in caplog.text and monotonic() < deadline:
+        sleep(0.01)
+
+    # Remains alive and idle without re-acquiring the lock or restarting.
+    sleep(0.05)
+    assert thread.is_alive() is True
+    assert lock_acquisitions == 1
+    assert events == ["lock:acquired", "run:completed", "lock:released"]
+    assert "Demo match has completed" in caplog.text
+
+    stop_event.set()
+    thread.join(timeout=2.0)
+    assert thread.is_alive() is False
+    assert lock_acquisitions == 1
+
+
+@requires_test_database
+def test_completed_match_releases_advisory_lock_while_waiting_for_stop(
+    test_engine,
+    clean_database,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="app.services.simulator")
+
+    class WicketGenerator:
+        def next_delivery(self) -> Delivery:
+            return Delivery(wicket=True, wicket_type="bowled")
+
+    setup_simulator = CricketSimulator(
+        test_engine, delivery_generator=WicketGenerator()
+    )
+    for _ in range(20):
+        setup_simulator.run_once()
+
+    stop_event = Event()
+    simulator = CricketSimulator(
+        test_engine, interval_seconds=0.01, delivery_generator=WicketGenerator()
+    )
+    thread = Thread(target=simulator.run_forever, args=(stop_event,), daemon=True)
+    thread.start()
+
+    deadline = monotonic() + 3.0
+    while "Demo match has completed" not in caplog.text and monotonic() < deadline:
+        sleep(0.01)
+
+    assert "Demo match has completed" in caplog.text
+    assert thread.is_alive() is True
+
+    # Verify the PostgreSQL advisory lock has been released while the thread
+    # remains alive and idle waiting on stop_event.
+    with test_engine.connect() as connection:
+        assert try_acquire_simulator_lock(connection) is True
+        release_simulator_lock(connection)
+        connection.commit()
+
+    stop_event.set()
+    thread.join(timeout=2.0)
+    assert thread.is_alive() is False

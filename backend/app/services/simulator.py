@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 from contextlib import contextmanager
 from threading import Event
@@ -22,6 +23,7 @@ DEMO_MATCH_ID = "demo"
 INDIA = "India"
 AUSTRALIA = "Australia"
 SIMULATOR_LOCK_KEY = "krikbuzz-live:demo-simulator"
+logger = logging.getLogger(__name__)
 
 _TEAM_PLAYERS = {
     INDIA: (
@@ -292,7 +294,12 @@ class CricketSimulator:
                 # Another worker owns the lock. Do not generate or retry in a
                 # way that could bypass the singleton ownership decision.
                 return
-            except CompletedMatchError:
+            except CompletedMatchError as error:
+                logger.info(
+                    "Demo match has completed (%s); simulator idle until shutdown",
+                    error,
+                )
+                stop_event.wait()
                 return
             except SQLAlchemyError:
                 # A disconnect invalidates the old connection and lock
