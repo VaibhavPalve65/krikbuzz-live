@@ -10,6 +10,22 @@ A full-stack cricket match centre featuring ball-by-ball scoring, real-time WebS
   <a href="https://krikbuzz-live-api-ai61.onrender.com/api/health"><strong>API Health</strong></a>
 </p>
 
+## Application Screenshots
+
+### Match Centre
+
+![Krikbuzz Live match centre](docs/screenshots/01-match-centre.png)
+
+### Grounded Ask Match
+
+![Ask Match grounded answer](docs/screenshots/02-ask-match-grounded.png)
+
+### Predictions and Leaderboard
+
+![Predictions and leaderboard](docs/screenshots/03-predictions.png)
+
+> Screenshots show the completed India AI Open 2026 demo match. Predictions are closed for this completed match.
+
 ---
 
 ## Overview
