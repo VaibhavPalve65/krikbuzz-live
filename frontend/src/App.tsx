@@ -11,6 +11,7 @@ import { StatsTables } from './components/StatsTables'
 import { useAuth } from './hooks/useAuth'
 import { useMatchRealtime } from './hooks/useMatchRealtime'
 import { ApiError, api } from './lib/api'
+import { getLatestLiveInnings } from './lib/cricket'
 import type { MatchSummary } from './types/api'
 
 type RightTab = 'chat' | 'ask' | 'predict'
@@ -59,16 +60,17 @@ export function App() {
     void loadMatches()
   })
 
-  // Reset manual innings selection when switching matches.
+  const inningsList = realtime.scorecard?.innings ?? []
+  const latestLiveInnings = getLatestLiveInnings(inningsList)
+  const latestLiveInningsId = latestLiveInnings?.id ?? null
+
+  // Reset manual innings selection when switching matches or when a new live innings starts.
   useEffect(() => {
     setActiveInningsId(null)
-  }, [selectedMatchId])
+  }, [selectedMatchId, latestLiveInningsId])
 
-  const inningsList = realtime.scorecard?.innings ?? []
   const resolvedInnings =
-    inningsList.find((i) => i.id === activeInningsId) ??
-    inningsList.find((i) => i.status === 'live') ??
-    inningsList[inningsList.length - 1]
+    inningsList.find((i) => i.id === activeInningsId) ?? latestLiveInnings
   const resolvedInningsBalls = resolvedInnings
     ? realtime.balls.filter((b) => b.innings_id === resolvedInnings.id)
     : []

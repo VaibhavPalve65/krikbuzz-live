@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import Ball, Innings, Match, Player
 from app.domain.cricket.scoring import Delivery, InningsScore
-from app.services.match_format import MAX_LEGAL_BALLS, MAX_WICKETS
+from app.services.match_format import DEMO_MATCH_ID, MAX_LEGAL_BALLS, MAX_WICKETS
 
 
 BOWLER_CREDITED_WICKETS = frozenset(
@@ -165,6 +165,47 @@ def build_match_snapshot(
         if ball.innings_id in balls_by_innings:
             balls_by_innings[ball.innings_id].append(ball)
 
+    is_demo_match = match.id == DEMO_MATCH_ID
+    if is_demo_match:
+        eligible_innings = innings_rows
+        if up_to_seq is not None:
+            latest_ball_innings_id = balls[-1].innings_id if balls else None
+            if latest_ball_innings_id is not None:
+                latest_ball_innings = next(
+                    (
+                        inn
+                        for inn in innings_rows
+                        if inn.id == latest_ball_innings_id
+                    ),
+                    None,
+                )
+                if latest_ball_innings is not None:
+                    eligible_innings = [
+                        inn
+                        for inn in innings_rows
+                        if inn.innings_number <= latest_ball_innings.innings_number
+                    ]
+            else:
+                eligible_innings = [
+                    inn for inn in innings_rows if inn.innings_number == 1
+                ]
+        if eligible_innings:
+            latest_innings_number = eligible_innings[-1].innings_number
+            cycle_start = (
+                latest_innings_number - 1
+                if latest_innings_number % 2 == 0
+                else latest_innings_number
+            )
+            scoped_innings_rows = [
+                inn
+                for inn in eligible_innings
+                if cycle_start <= inn.innings_number <= latest_innings_number
+            ]
+        else:
+            scoped_innings_rows = []
+    else:
+        scoped_innings_rows = innings_rows
+
     innings_summaries: list[dict[str, object]] = []
     batting_stats: list[dict[str, object]] = []
     bowling_stats: list[dict[str, object]] = []
@@ -182,11 +223,16 @@ def build_match_snapshot(
         valid_player_refs.add(str(player.id))
         valid_player_refs.add(f"player:{player.id}")
 
-    first_innings_score: int | None = None
+    scores_by_innings_number: dict[int, int] = {}
 
-    for inn in innings_rows:
+    for inn in scoped_innings_rows:
         inn_balls = balls_by_innings.get(inn.id, [])
-        if up_to_seq is not None and inn.innings_number > 1 and not inn_balls:
+        if (
+            not is_demo_match
+            and up_to_seq is not None
+            and inn.innings_number > 1
+            and not inn_balls
+        ):
             continue
 
         valid_innings_refs.add(f"innings:{inn.innings_number}")
@@ -342,6 +388,17 @@ def build_match_snapshot(
         for over_num in sorted(overs):
             over_summaries.append(overs[over_num])
 
+        is_chase_innings = (
+            inn.innings_number % 2 == 0
+            if is_demo_match
+            else inn.innings_number == 2
+        )
+        previous_innings_score = (
+            scores_by_innings_number.get(inn.innings_number - 1)
+            if is_chase_innings
+            else None
+        )
+
         summary: dict[str, object] = {
             "innings_id": inn.id,
             "innings_number": inn.innings_number,
@@ -355,9 +412,9 @@ def build_match_snapshot(
                     if score.wickets >= MAX_WICKETS
                     or score.legal_balls >= MAX_LEGAL_BALLS
                     or (
-                        inn.innings_number == 2
-                        and first_innings_score is not None
-                        and score.total_runs >= first_innings_score + 1
+                        is_chase_innings
+                        and previous_innings_score is not None
+                        and score.total_runs >= previous_innings_score + 1
                     )
                     else "live"
                 )
@@ -371,10 +428,9 @@ def build_match_snapshot(
             "run_rate": round(score.run_rate, 2),
             "extras_breakdown": extras_breakdown,
         }
-        if inn.innings_number == 1:
-            first_innings_score = score.total_runs
-        elif inn.innings_number == 2 and first_innings_score is not None:
-            target = first_innings_score + 1
+        scores_by_innings_number[inn.innings_number] = score.total_runs
+        if is_chase_innings and previous_innings_score is not None:
+            target = previous_innings_score + 1
             runs_needed = max(0, target - score.total_runs)
             balls_remaining = max(0, MAX_LEGAL_BALLS - score.legal_balls)
             required_run_rate = (
@@ -389,11 +445,15 @@ def build_match_snapshot(
 
         innings_summaries.append(summary)
 
-    result = _compute_result(innings_summaries)
+    result = None if is_demo_match else _compute_result(innings_summaries)
     effective_status = (
-        match.status
-        if up_to_seq is None
-        else ("completed" if result is not None else "live")
+        "live"
+        if is_demo_match
+        else (
+            match.status
+            if up_to_seq is None
+            else ("completed" if result is not None else "live")
+        )
     )
 
     data: dict[str, object] = {

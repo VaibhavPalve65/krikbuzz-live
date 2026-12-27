@@ -842,3 +842,80 @@ def test_concurrent_settlement_is_serialized_and_idempotent(test_engine) -> None
         assert prediction is not None
         assert prediction.scored_at is not None
         assert prediction.points == 10
+
+
+@requires_test_database
+def test_demo_predictions_isolated_and_settled_across_innings_cycles(context) -> None:
+    client, factory = context
+    with factory() as session:
+        bootstrap_demo_match(session)
+        fan = _create_user(session, "cycle-fan@example.com")
+        session.commit()
+        token = _token(fan)
+
+    # Innings 1 over 0: predict "0-5"
+    assert _submit(client, token, match_id="demo", innings=1, over=0, bucket="0-5").status_code == 201
+
+    # Complete innings 1 with 10 wickets (0 runs -> exact 10 pts)
+    with factory() as session:
+        _complete_first_innings(session, runs=0)
+        session.commit()
+
+    # Innings 2 over 0 (same fan, same over index!): predict "0-5"
+    assert _submit(client, token, match_id="demo", innings=2, over=0, bucket="0-5").status_code == 201
+
+    # Score 2 runs to win innings 2 and automatically start innings 3 (match stays live!)
+    with factory() as session:
+        inn2 = session.scalar(
+            select(Innings).where(Innings.match_id == "demo", Innings.innings_number == 2)
+        )
+        players = session.scalars(select(Player).where(Player.match_id == "demo")).all()
+        assert inn2 is not None
+        aus_batter = next(p for p in players if p.team_name == "Australia")
+        ind_bowler = next(p for p in players if p.team_name == "India")
+        record_delivery(
+            session,
+            match_id="demo",
+            innings_id=inn2.id,
+            batter_id=aus_batter.id,
+            bowler_id=ind_bowler.id,
+            delivery=Delivery(batter_runs=2),
+        )
+        session.commit()
+
+    # Innings 3 over 0 (same fan, same over index!): allowed and isolated!
+    assert _submit(client, token, match_id="demo", innings=3, over=0, bucket="6-10").status_code == 201
+    # Duplicate inside innings 3 over 0 is still rejected.
+    assert _submit(client, token, match_id="demo", innings=3, over=0, bucket="11+").status_code == 409
+
+    # Complete innings 3 over 0 with 6 legal balls scoring 6 runs total (exact 10 pts).
+    with factory() as session:
+        inn3 = session.scalar(
+            select(Innings).where(Innings.match_id == "demo", Innings.innings_number == 3)
+        )
+        players = session.scalars(select(Player).where(Player.match_id == "demo")).all()
+        assert inn3 is not None
+        ind_batter = next(p for p in players if p.team_name == "India")
+        aus_bowler = next(p for p in players if p.team_name == "Australia")
+        for ball_index in range(6):
+            record_delivery(
+                session,
+                match_id="demo",
+                innings_id=inn3.id,
+                batter_id=ind_batter.id,
+                bowler_id=aus_bowler.id,
+                delivery=Delivery(batter_runs=1),
+            )
+        session.commit()
+
+    leaderboard = client.get("/api/matches/demo/leaderboard")
+    assert leaderboard.status_code == 200
+    assert leaderboard.json() == [
+        {
+            "rank": 1,
+            "name": "Cycle-Fan",
+            "total_points": 30,
+            "correct_predictions": 3,
+            "total_settled_predictions": 3,
+        }
+    ]

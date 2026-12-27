@@ -381,6 +381,48 @@ def test_reconciliation_catches_up_from_last_sent_sequence_without_gaps() -> Non
     app.dependency_overrides.clear()
 
 
+def test_websocket_reconnect_replay_across_multiple_innings_without_gaps_or_duplicates() -> None:
+    def _inning_ball(seq: int, innings_id: int) -> dict[str, object]:
+        event = _ball_event(seq)
+        event["innings_id"] = innings_id
+        return event
+
+    # Innings 1: seq 1..10, Innings 2: seq 11..15
+    initial_history = [_inning_ball(s, 1) for s in range(1, 11)] + [
+        _inning_ball(s, 2) for s in range(11, 16)
+    ]
+    hub = FakeHub(initial_history)
+
+    with _client_for_hub(hub) as client:
+        with client.websocket_connect("/ws?matchId=demo&since=0") as ws:
+            first_pass = [ws.receive_json() for _ in range(15)]
+            assert [e["seq"] for e in first_pass] == list(range(1, 16))
+            assert [e["innings_id"] for e in first_pass] == [1] * 10 + [2] * 5
+
+            # Live ball finishing innings 2 (seq 16) + duplicate (seq 16)
+            hub.emit(_inning_ball(16, 2))
+            hub.emit(_inning_ball(16, 2))
+            hub.emit(_inning_ball(17, 3))
+            evt16 = ws.receive_json()
+            evt17 = ws.receive_json()
+            assert (evt16["seq"], evt16["innings_id"]) == (16, 2)
+            assert (evt17["seq"], evt17["innings_id"]) == (17, 3)
+
+        # Client disconnects; innings 3 continues and innings 4 begins.
+        hub.history.extend(
+            [_inning_ball(s, 3) for s in range(18, 23)]
+            + [_inning_ball(s, 4) for s in range(23, 26)]
+        )
+
+        # Reconnect using last received seq=17 -> exact gap-free, duplicate-free replay.
+        with client.websocket_connect("/ws?matchId=demo&since=17") as ws:
+            replayed = [ws.receive_json() for _ in range(8)]
+            assert [e["seq"] for e in replayed] == list(range(18, 26))
+            assert [e["innings_id"] for e in replayed] == [3] * 5 + [4] * 3
+
+    app.dependency_overrides.clear()
+
+
 def test_multiple_websocket_subscribers_receive_the_same_event() -> None:
     hub = FakeHub([])
 

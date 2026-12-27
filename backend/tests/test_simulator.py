@@ -468,7 +468,7 @@ def test_simulator_starts_next_innings_after_twenty_overs(
 
 
 @requires_test_database
-def test_simulator_restart_does_not_reopen_completed_match(
+def test_simulator_recovers_already_completed_demo_match_idempotently(
     test_engine, clean_database
 ) -> None:
     class WicketGenerator:
@@ -481,21 +481,66 @@ def test_simulator_restart_does_not_reopen_completed_match(
     for _ in range(20):
         simulator.run_once()
 
+    # Simulate a legacy pre-fix database where demo was left completed after innings 2.
+    with sessionmaker(bind=test_engine, expire_on_commit=False)() as session:
+        match = session.scalar(select(Match).where(Match.id == DEMO_MATCH_ID))
+        assert match is not None
+        match.status = "completed"
+        innings_rows = session.scalars(
+            select(Innings)
+            .where(Innings.match_id == DEMO_MATCH_ID)
+            .order_by(Innings.innings_number)
+        ).all()
+        assert len(innings_rows) == 3
+        innings_rows[2].status = "completed"
+        session.delete(innings_rows[2])
+        session.commit()
+
+    # Recover twice to prove idempotency: reopens match and creates only innings 3.
+    with sessionmaker(bind=test_engine, expire_on_commit=False)() as session:
+        bootstrap_demo_match(session)
+        session.commit()
+    with sessionmaker(bind=test_engine, expire_on_commit=False)() as session:
+        bootstrap_demo_match(session)
+        session.commit()
+
     with sessionmaker(bind=test_engine, expire_on_commit=False)() as session:
         assert session.scalar(
             select(Match.status).where(Match.id == DEMO_MATCH_ID)
-        ) == "completed"
-        assert session.scalar(
-            select(text("count(*)")).select_from(Innings).where(
-                Innings.match_id == DEMO_MATCH_ID
-            )
-        ) == 2
+        ) == "live"
+        innings_rows = session.scalars(
+            select(Innings)
+            .where(Innings.match_id == DEMO_MATCH_ID)
+            .order_by(Innings.innings_number)
+        ).all()
+        assert [
+            (inn.innings_number, inn.batting_team, inn.bowling_team, inn.status)
+            for inn in innings_rows
+        ] == [
+            (1, INDIA, AUSTRALIA, "completed"),
+            (2, AUSTRALIA, INDIA, "completed"),
+            (3, INDIA, AUSTRALIA, "live"),
+        ]
 
+    # Resuming simulation writes seq 21 in innings 3 and retains balls 1..20.
     restarted = CricketSimulator(
         test_engine, delivery_generator=WicketGenerator()
     )
-    with pytest.raises(CompletedMatchError):
-        restarted.run_once()
+    assert restarted.run_once() is True
+    with sessionmaker(bind=test_engine, expire_on_commit=False)() as session:
+        balls = session.scalars(
+            select(Ball)
+            .where(Ball.match_id == DEMO_MATCH_ID)
+            .order_by(Ball.seq)
+        ).all()
+        assert [ball.seq for ball in balls] == list(range(1, 22))
+        assert balls[-1].innings_id == innings_rows[2].id
+
+
+def test_simulator_rejects_interval_above_three_seconds() -> None:
+    CricketSimulator(object(), interval_seconds=3.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="at most 3 seconds"):
+        CricketSimulator(object(), interval_seconds=3.01)  # type: ignore[arg-type]
 
 
 @requires_test_database
@@ -632,22 +677,13 @@ def test_run_forever_waits_idle_after_completed_match_and_releases_lock(
 
 
 @requires_test_database
-def test_completed_match_releases_advisory_lock_while_waiting_for_stop(
+def test_simulator_continues_across_completed_two_innings_cycle_and_releases_lock(
     test_engine,
     clean_database,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    caplog.set_level(logging.INFO, logger="app.services.simulator")
-
     class WicketGenerator:
         def next_delivery(self) -> Delivery:
             return Delivery(wicket=True, wicket_type="bowled")
-
-    setup_simulator = CricketSimulator(
-        test_engine, delivery_generator=WicketGenerator()
-    )
-    for _ in range(20):
-        setup_simulator.run_once()
 
     stop_event = Event()
     simulator = CricketSimulator(
@@ -656,20 +692,44 @@ def test_completed_match_releases_advisory_lock_while_waiting_for_stop(
     thread = Thread(target=simulator.run_forever, args=(stop_event,), daemon=True)
     thread.start()
 
-    deadline = monotonic() + 3.0
-    while "Demo match has completed" not in caplog.text and monotonic() < deadline:
-        sleep(0.01)
+    deadline = monotonic() + 5.0
+    count = 0
+    while monotonic() < deadline:
+        with test_engine.connect() as connection:
+            count = connection.execute(
+                text("SELECT count(*) FROM balls WHERE match_id = :match_id"),
+                {"match_id": DEMO_MATCH_ID},
+            ).scalar_one()
+        if count >= 25:
+            break
+        sleep(0.02)
 
-    assert "Demo match has completed" in caplog.text
-    assert thread.is_alive() is True
+    stop_event.set()
+    thread.join(timeout=3.0)
+    assert thread.is_alive() is False
+    assert count >= 25
 
-    # Verify the PostgreSQL advisory lock has been released while the thread
-    # remains alive and idle waiting on stop_event.
+    with sessionmaker(bind=test_engine, expire_on_commit=False)() as session:
+        match = session.scalar(select(Match).where(Match.id == DEMO_MATCH_ID))
+        assert match is not None and match.status == "live"
+        innings_rows = session.scalars(
+            select(Innings)
+            .where(Innings.match_id == DEMO_MATCH_ID)
+            .order_by(Innings.innings_number)
+        ).all()
+        assert len(innings_rows) >= 3
+        assert innings_rows[0].status == "completed"
+        assert innings_rows[1].status == "completed"
+        assert innings_rows[-1].status == "live"
+        balls = session.scalars(
+            select(Ball)
+            .where(Ball.match_id == DEMO_MATCH_ID)
+            .order_by(Ball.seq)
+        ).all()
+        assert [ball.seq for ball in balls] == list(range(1, len(balls) + 1))
+
+    # Advisory lock is released after graceful shutdown.
     with test_engine.connect() as connection:
         assert try_acquire_simulator_lock(connection) is True
         release_simulator_lock(connection)
         connection.commit()
-
-    stop_event.set()
-    thread.join(timeout=2.0)
-    assert thread.is_alive() is False

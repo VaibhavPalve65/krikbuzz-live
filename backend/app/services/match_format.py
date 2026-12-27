@@ -1,5 +1,9 @@
 """Constants for the existing India AI Open demo match format."""
 
+DEMO_MATCH_ID = "demo"
+DEMO_INTERVAL_SECONDS = 1.0
+MAX_DEMO_INTERVAL_SECONDS = 3.0
+
 INNINGS_OVERS = 20
 MAX_LEGAL_BALLS = INNINGS_OVERS * 6
 MAX_WICKETS = 10

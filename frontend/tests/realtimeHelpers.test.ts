@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  formatOrdinal,
   getCompletedLegalOversByInnings,
+  getCurrentCycleInnings,
+  getLatestLiveInnings,
   shouldRefreshLeaderboardForOvers,
   shouldRefreshScorecardOnBall,
 } from '../src/lib/cricket.ts'
@@ -201,4 +204,144 @@ test('leaderboard refreshes strictly at completed legal over boundaries per inni
   ])
   assert.equal(step4.shouldRefresh, false)
   assert.equal(step4.nextKey, '1:1,2:1')
+})
+
+test('scoreboard keeps only current two-innings cycle visible as innings grow', () => {
+  assert.equal(formatOrdinal(1), '1st')
+  assert.equal(formatOrdinal(2), '2nd')
+  assert.equal(formatOrdinal(3), '3rd')
+  assert.equal(formatOrdinal(4), '4th')
+  assert.equal(formatOrdinal(11), '11th')
+  assert.equal(formatOrdinal(12), '12th')
+  assert.equal(formatOrdinal(13), '13th')
+  assert.equal(formatOrdinal(21), '21st')
+
+  const makeInn = (n: number, status: 'live' | 'completed') => ({
+    id: n,
+    innings_number: n,
+    batting_team: n % 2 === 1 ? 'India' : 'Australia',
+    bowling_team: n % 2 === 1 ? 'Australia' : 'India',
+    status,
+  })
+
+  // Cycle 1 -> [1, 2]
+  assert.deepEqual(
+    getCurrentCycleInnings([makeInn(1, 'completed'), makeInn(2, 'live')]).map((i) => i.innings_number),
+    [1, 2],
+  )
+  // Cycle 2 start -> [3]
+  const cycle2Start = [makeInn(1, 'completed'), makeInn(2, 'completed'), makeInn(3, 'live')]
+  assert.equal(getLatestLiveInnings(cycle2Start)?.innings_number, 3)
+  assert.deepEqual(
+    getCurrentCycleInnings(cycle2Start).map((i) => i.innings_number),
+    [3],
+  )
+  // Cycle 2 chase -> [3, 4]
+  const cycle2Chase = [
+    makeInn(1, 'completed'),
+    makeInn(2, 'completed'),
+    makeInn(3, 'completed'),
+    makeInn(4, 'live'),
+  ]
+  assert.equal(getLatestLiveInnings(cycle2Chase)?.innings_number, 4)
+  assert.deepEqual(
+    getCurrentCycleInnings(cycle2Chase).map((i) => i.innings_number),
+    [3, 4],
+  )
+  // Cycle 3 chase -> [5, 6] (bounded to 2 tabs, never unbounded)
+  const cycle3Chase = [
+    makeInn(1, 'completed'),
+    makeInn(2, 'completed'),
+    makeInn(3, 'completed'),
+    makeInn(4, 'completed'),
+    makeInn(5, 'completed'),
+    makeInn(6, 'live'),
+  ]
+  assert.deepEqual(
+    getCurrentCycleInnings(cycle3Chase).map((i) => i.innings_number),
+    [5, 6],
+  )
+})
+
+test('innings 4 chase uses innings 3 target and unknown new innings triggers refresh', () => {
+  const scorecard: ScorecardResponse = {
+    match_id: 'demo',
+    name: 'Demo Match',
+    status: 'live',
+    innings: [
+      {
+        id: 1,
+        innings_number: 1,
+        batting_team: 'India',
+        bowling_team: 'Australia',
+        status: 'completed',
+        score: 4,
+        wickets: 10,
+        legal_balls: 10,
+        overs: '1.4',
+        run_rate: 2.4,
+      },
+      {
+        id: 2,
+        innings_number: 2,
+        batting_team: 'Australia',
+        bowling_team: 'India',
+        status: 'completed',
+        score: 5,
+        wickets: 0,
+        legal_balls: 1,
+        overs: '0.1',
+        run_rate: 30,
+      },
+      {
+        id: 3,
+        innings_number: 3,
+        batting_team: 'India',
+        bowling_team: 'Australia',
+        status: 'completed',
+        score: 10,
+        wickets: 10,
+        legal_balls: 10,
+        overs: '1.4',
+        run_rate: 6,
+      },
+      {
+        id: 4,
+        innings_number: 4,
+        batting_team: 'Australia',
+        bowling_team: 'India',
+        status: 'live',
+        score: 0,
+        wickets: 0,
+        legal_balls: 0,
+        overs: '0.0',
+        run_rate: 0,
+      },
+    ],
+  }
+
+  const inn3Ball = makeBall({ seq: 20, innings_id: 3, batter_runs: 10 })
+  const inn4Six = makeBall({ seq: 21, innings_id: 4, delivery_number: 1, batter_runs: 6 })
+  const inn4Four = makeBall({ seq: 22, innings_id: 4, delivery_number: 2, batter_runs: 4 })
+  const inn4Win = makeBall({ seq: 23, innings_id: 4, delivery_number: 3, batter_runs: 1 })
+
+  // 6 > inn1 target (5), but target for inn4 is inn3+1 = 11 -> no refresh yet.
+  assert.equal(shouldRefreshScorecardOnBall(inn4Six, [inn3Ball, inn4Six], scorecard), false)
+  // Tied at 10 -> still no refresh.
+  assert.equal(
+    shouldRefreshScorecardOnBall(inn4Four, [inn3Ball, inn4Six, inn4Four], scorecard),
+    false,
+  )
+  // Reached 11 >= 11 -> refresh immediately!
+  assert.equal(
+    shouldRefreshScorecardOnBall(inn4Win, [inn3Ball, inn4Six, inn4Four, inn4Win], scorecard),
+    true,
+  )
+
+  // First ball of newly created innings 5 (not yet in scorecard.innings) -> refresh immediately!
+  const inn5Start = makeBall({ seq: 24, innings_id: 5, delivery_number: 1, batter_runs: 0 })
+  assert.equal(
+    shouldRefreshScorecardOnBall(inn5Start, [inn3Ball, inn4Six, inn4Four, inn4Win, inn5Start], scorecard),
+    true,
+  )
 })

@@ -2,6 +2,9 @@ import {
   ballChipLabel,
   computeMatchResultText,
   deriveInningsScore,
+  formatOrdinal,
+  getCurrentCycleInnings,
+  getLatestLiveInnings,
   groupBallsByOver,
 } from '../lib/cricket'
 import type { BallRecord, ScorecardResponse } from '../types/api'
@@ -25,10 +28,10 @@ export function Scoreboard({
 
   const liveInnings =
     sortedInnings.find((i) => i.id === activeInningsId) ??
-    sortedInnings.find((i) => i.status === 'live') ??
-    sortedInnings[sortedInnings.length - 1]
+    getLatestLiveInnings(sortedInnings)
 
-  const enrichedInnings = sortedInnings.map((inn) => {
+  const visibleInnings = getCurrentCycleInnings(sortedInnings, liveInnings?.id)
+  const enrichedInnings = visibleInnings.map((inn) => {
     const innBalls = balls.filter((b) => b.innings_id === inn.id)
     if (innBalls.length === 0) return inn
     const derived = deriveInningsScore(innBalls)
@@ -43,8 +46,8 @@ export function Scoreboard({
   })
 
   const current = enrichedInnings.find((i) => i.id === liveInnings?.id)
-  const firstInn = enrichedInnings.find((i) => i.innings_number === 1)
-  const secondInn = enrichedInnings.find((i) => i.innings_number === 2)
+  const firstInn = enrichedInnings.find((i) => i.innings_number % 2 === 1)
+  const secondInn = enrichedInnings.find((i) => i.innings_number % 2 === 0)
   const banner = computeMatchResultText(firstInn, secondInn, scorecard.status)
 
   const currentBalls = current
@@ -73,7 +76,12 @@ export function Scoreboard({
       <div className="scoreboard-meta">
         <div>
           <h2 className="scoreboard-title">{scorecard.name}</h2>
-          <span className="match-card-id">Match ID: {scorecard.match_id}</span>
+          <span className="match-card-id">
+            Match ID: {scorecard.match_id}
+            {current && current.innings_number > 2
+              ? ` · Cycle ${Math.ceil(current.innings_number / 2)}`
+              : ''}
+          </span>
         </div>
         <span className={`status-badge ${statusTone}`}>
           {scorecard.status === 'live' && (
@@ -96,7 +104,7 @@ export function Scoreboard({
                 className={`innings-tab${isActive ? ' active' : ''}`}
                 onClick={() => onSelectInnings(inn.id)}
               >
-                {inn.innings_number === 1 ? '1st' : '2nd'} · {inn.batting_team}{' '}
+                {formatOrdinal(inn.innings_number)} · {inn.batting_team}{' '}
                 <span className="tabular">
                   {inn.score}/{inn.wickets} ({inn.overs})
                 </span>

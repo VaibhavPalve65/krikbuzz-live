@@ -17,9 +17,13 @@ from app.services.delivery_service import (
     record_delivery,
     reconstruct_innings_score,
 )
+from app.services.match_format import (
+    DEMO_INTERVAL_SECONDS,
+    DEMO_MATCH_ID,
+    MAX_DEMO_INTERVAL_SECONDS,
+)
 
 
-DEMO_MATCH_ID = "demo"
 INDIA = "India"
 AUSTRALIA = "Australia"
 SIMULATOR_LOCK_KEY = "krikbuzz-live:demo-simulator"
@@ -64,12 +68,16 @@ class SimulatorLockUnavailable(RuntimeError):
 
 
 def bootstrap_demo_match(session: Session) -> Match:
-    """Create the demo match, players, and first innings idempotently.
+    """Create or safely recover the always-live demo match idempotently.
 
     The caller owns the transaction. The function flushes new state but does
-    not commit it, so it can be used safely during simulator startup.
+    not commit it, so it can be used safely during simulator startup. If the
+    demo match was previously left ``completed``, it is reopened to ``live``
+    and given its next numbered innings without deleting historical data.
     """
-    match = session.scalar(select(Match).where(Match.id == DEMO_MATCH_ID))
+    match = session.scalar(
+        select(Match).where(Match.id == DEMO_MATCH_ID).with_for_update()
+    )
     if match is None:
         match = Match(
             id=DEMO_MATCH_ID,
@@ -78,6 +86,8 @@ def bootstrap_demo_match(session: Session) -> Match:
         )
         session.add(match)
         session.flush()
+    elif match.status == "completed":
+        match.status = "live"
 
     existing_players = {
         player.name: player
@@ -106,22 +116,40 @@ def bootstrap_demo_match(session: Session) -> Match:
                 )
             )
 
-    first_innings = session.scalar(
-        select(Innings).where(
+    live_innings = session.scalar(
+        select(Innings)
+        .where(
             Innings.match_id == DEMO_MATCH_ID,
-            Innings.innings_number == 1,
+            Innings.status == "live",
         )
+        .order_by(Innings.innings_number.desc())
     )
-    if first_innings is None:
-        session.add(
-            Innings(
-                match_id=DEMO_MATCH_ID,
-                innings_number=1,
-                batting_team=INDIA,
-                bowling_team=AUSTRALIA,
-                status="live",
-            )
+    if live_innings is None:
+        latest_innings = session.scalar(
+            select(Innings)
+            .where(Innings.match_id == DEMO_MATCH_ID)
+            .order_by(Innings.innings_number.desc())
         )
+        if latest_innings is None:
+            session.add(
+                Innings(
+                    match_id=DEMO_MATCH_ID,
+                    innings_number=1,
+                    batting_team=INDIA,
+                    bowling_team=AUSTRALIA,
+                    status="live",
+                )
+            )
+        else:
+            session.add(
+                Innings(
+                    match_id=DEMO_MATCH_ID,
+                    innings_number=latest_innings.innings_number + 1,
+                    batting_team=latest_innings.bowling_team,
+                    bowling_team=latest_innings.batting_team,
+                    status="live",
+                )
+            )
 
     session.flush()
     return match
@@ -243,11 +271,14 @@ class CricketSimulator:
         self,
         engine: Engine,
         *,
-        interval_seconds: float = 1.0,
+        interval_seconds: float = DEMO_INTERVAL_SECONDS,
         delivery_generator: DeliveryGenerator | None = None,
     ) -> None:
-        if interval_seconds <= 0:
-            raise ValueError("interval_seconds must be positive")
+        if interval_seconds <= 0 or interval_seconds > MAX_DEMO_INTERVAL_SECONDS:
+            raise ValueError(
+                "interval_seconds must be positive and at most "
+                f"{MAX_DEMO_INTERVAL_SECONDS:g} seconds"
+            )
         self.engine = engine
         self.interval_seconds = interval_seconds
         self.delivery_generator = delivery_generator or DeliveryGenerator()

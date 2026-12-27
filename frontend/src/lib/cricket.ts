@@ -67,6 +67,48 @@ export function formatOvers(legalBalls: number): string {
   return `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`
 }
 
+export function formatOrdinal(n: number): string {
+  const mod100 = n % 100
+  if (mod100 >= 11 && mod100 <= 13) return `${n}th`
+  const mod10 = n % 10
+  if (mod10 === 1) return `${n}st`
+  if (mod10 === 2) return `${n}nd`
+  if (mod10 === 3) return `${n}rd`
+  return `${n}th`
+}
+
+export function getLatestLiveInnings<
+  T extends { innings_number: number; status: string },
+>(innings: readonly T[]): T | undefined {
+  const sortedDesc = innings
+    .slice()
+    .sort((a, b) => b.innings_number - a.innings_number)
+  return sortedDesc.find((inn) => inn.status === 'live') ?? sortedDesc[0]
+}
+
+export function getCurrentCycleInnings<
+  T extends { id: number; innings_number: number; status: string },
+>(innings: readonly T[], activeInningsId?: number | null): T[] {
+  if (innings.length === 0) return []
+  const sorted = innings
+    .slice()
+    .sort((a, b) => a.innings_number - b.innings_number)
+  const anchor =
+    (activeInningsId != null
+      ? sorted.find((inn) => inn.id === activeInningsId)
+      : undefined) ?? getLatestLiveInnings(sorted)
+  if (!anchor) return sorted.slice(-2)
+  const cycleStart =
+    anchor.innings_number % 2 === 0
+      ? anchor.innings_number - 1
+      : anchor.innings_number
+  const cycleEnd = cycleStart + 1
+  return sorted.filter(
+    (inn) =>
+      inn.innings_number >= cycleStart && inn.innings_number <= cycleEnd,
+  )
+}
+
 export function ballChipLabel(ball: BallRecord): {
   label: string
   variant: 'normal' | 'four' | 'six' | 'wicket' | 'extra'
@@ -296,19 +338,25 @@ export function hasTargetBeenReached(
   balls: readonly BallRecord[],
   scorecard: ScorecardResponse | null,
 ): boolean {
-  if (!scorecard) return false
-  const firstInnings = scorecard.innings.find((inn) => inn.innings_number === 1)
-  const secondInnings = scorecard.innings.find((inn) => inn.innings_number === 2)
-  if (!firstInnings || !secondInnings) return false
+  if (!scorecard || scorecard.innings.length < 2) return false
+  const sorted = scorecard.innings
+    .slice()
+    .sort((a, b) => a.innings_number - b.innings_number)
+  const latestInnings = sorted[sorted.length - 1]
+  if (latestInnings.innings_number % 2 !== 0) return false
+  const previousInnings = sorted.find(
+    (inn) => inn.innings_number === latestInnings.innings_number - 1,
+  )
+  if (!previousInnings) return false
 
-  const firstBalls = balls.filter((ball) => ball.innings_id === firstInnings.id)
-  const secondBalls = balls.filter((ball) => ball.innings_id === secondInnings.id)
-  const firstScore =
-    firstBalls.length > 0 ? deriveInningsScore(firstBalls).score : firstInnings.score
-  const secondScore =
-    secondBalls.length > 0 ? deriveInningsScore(secondBalls).score : secondInnings.score
+  const prevBalls = balls.filter((ball) => ball.innings_id === previousInnings.id)
+  const chaseBalls = balls.filter((ball) => ball.innings_id === latestInnings.id)
+  const prevScore =
+    prevBalls.length > 0 ? deriveInningsScore(prevBalls).score : previousInnings.score
+  const chaseScore =
+    chaseBalls.length > 0 ? deriveInningsScore(chaseBalls).score : latestInnings.score
 
-  return secondScore >= firstScore + 1
+  return chaseScore >= prevScore + 1
 }
 
 export function shouldRefreshScorecardOnBall(
@@ -316,6 +364,12 @@ export function shouldRefreshScorecardOnBall(
   ballsIncludingNew: readonly BallRecord[],
   scorecard: ScorecardResponse | null,
 ): boolean {
+  if (
+    scorecard !== null &&
+    !scorecard.innings.some((inn) => inn.id === ball.innings_id)
+  ) {
+    return true
+  }
   if (ball.is_legal && ball.delivery_number === 6) {
     return true
   }

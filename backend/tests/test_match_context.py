@@ -262,3 +262,109 @@ def test_snapshot_computes_chase_target_and_result(session_factory):
         finished = build_match_snapshot(session, match.id)
         assert finished.data["match"]["status"] == "completed"
         assert finished.data["match"]["result"] == "Australia won by 10 wickets"
+
+
+def test_demo_snapshot_targets_and_latest_cycle_grounding_across_cycles(
+    session_factory,
+) -> None:
+    with session_factory() as session:
+        match = Match(id="demo", name="India AI Open Demo", status="live")
+        inn1 = Innings(
+            match=match,
+            innings_number=1,
+            batting_team="India",
+            bowling_team="Australia",
+            status="live",
+        )
+        ind_batters = [
+            Player(match=match, name=f"IND {i}", team_name="India", role="batter")
+            for i in range(11)
+        ]
+        aus_batters = [
+            Player(match=match, name=f"AUS {i}", team_name="Australia", role="batter")
+            for i in range(11)
+        ]
+        session.add(match)
+        session.add(inn1)
+        session.add_all(ind_batters + aus_batters)
+        session.flush()
+
+        # Innings 1: 4 runs all out -> innings 2 created (target 5)
+        for idx, batter in enumerate(ind_batters[:10]):
+            record_delivery(
+                session,
+                match_id="demo",
+                innings_id=inn1.id,
+                batter_id=batter.id,
+                bowler_id=aus_batters[-1].id,
+                delivery=Delivery(
+                    batter_runs=4 if idx == 0 else 0,
+                    wicket=True,
+                    wicket_type="bowled",
+                ),
+                dismissed_player_id=batter.id,
+            )
+        inn2 = session.scalar(
+            text("SELECT id FROM innings WHERE match_id = 'demo' AND innings_number = 2")
+        )
+        assert inn2 is not None
+        # Innings 2: 6 runs -> completes cycle 1, creates innings 3
+        win_ball_inn2 = record_delivery(
+            session,
+            match_id="demo",
+            innings_id=inn2,
+            batter_id=aus_batters[0].id,
+            bowler_id=ind_batters[-1].id,
+            delivery=Delivery(batter_runs=6),
+        )
+        inn3 = session.scalar(
+            text("SELECT id FROM innings WHERE match_id = 'demo' AND innings_number = 3")
+        )
+        assert inn3 is not None
+        # Innings 3: 10 runs all out -> creates innings 4 (target 11)
+        for idx, batter in enumerate(ind_batters[:10]):
+            record_delivery(
+                session,
+                match_id="demo",
+                innings_id=inn3,
+                batter_id=batter.id,
+                bowler_id=aus_batters[-1].id,
+                delivery=Delivery(
+                    batter_runs=6 if idx == 0 else (4 if idx == 1 else 0),
+                    wicket=True,
+                    wicket_type="bowled",
+                ),
+                dismissed_player_id=batter.id,
+            )
+        inn4 = session.scalar(
+            text("SELECT id FROM innings WHERE match_id = 'demo' AND innings_number = 4")
+        )
+        assert inn4 is not None
+        # Innings 4: 4 runs (live chase against innings 3's 10 -> target 11)
+        record_delivery(
+            session,
+            match_id="demo",
+            innings_id=inn4,
+            batter_id=aus_batters[0].id,
+            bowler_id=ind_batters[-1].id,
+            delivery=Delivery(batter_runs=4),
+        )
+        session.commit()
+
+        # Latest Ask Match snapshot is bounded to cycle 2 (innings 3 & 4)
+        # with innings 4 target computed strictly from innings 3.
+        latest = build_match_snapshot(session, "demo")
+        assert latest.data["match"]["status"] == "live"
+        assert latest.data["match"]["result"] is None
+        innings_list = latest.data["innings"]
+        assert [inn["innings_number"] for inn in innings_list] == [3, 4]
+        assert innings_list[1]["target"] == 11
+        assert innings_list[1]["runs_needed"] == 7
+        assert innings_list[1]["balls_remaining"] == 119
+
+        # Point-in-time snapshot for commentary on innings 2 still sees cycle 1.
+        historical = build_match_snapshot(session, "demo", up_to_seq=win_ball_inn2.seq)
+        assert historical.data["match"]["status"] == "live"
+        hist_innings = historical.data["innings"]
+        assert [inn["innings_number"] for inn in hist_innings] == [1, 2]
+        assert hist_innings[1]["target"] == 5

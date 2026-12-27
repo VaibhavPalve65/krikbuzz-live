@@ -7,7 +7,12 @@ from app.db.models import Ball, Innings, Match, Player
 from app.domain.cricket.scoring import Delivery, InningsScore, validate_delivery
 from app.realtime.events import publish_ball_notification
 from app.services.commentary_service import enqueue_ball_commentary
-from app.services.match_format import INNINGS_OVERS, MAX_LEGAL_BALLS, MAX_WICKETS
+from app.services.match_format import (
+    DEMO_MATCH_ID,
+    INNINGS_OVERS,
+    MAX_LEGAL_BALLS,
+    MAX_WICKETS,
+)
 from app.services.prediction_service import settle_over_predictions
 
 
@@ -165,6 +170,12 @@ def record_delivery(
     return ball
 
 
+def _is_chase_innings(match_id: str, innings_number: int) -> bool:
+    if match_id == DEMO_MATCH_ID:
+        return innings_number % 2 == 0
+    return innings_number == 2
+
+
 def _advance_match_lifecycle(
     session: Session, match: Match, innings: Innings
 ) -> None:
@@ -172,20 +183,20 @@ def _advance_match_lifecycle(
         session, match_id=match.id, innings_id=innings.id
     )
     target_reached = False
-    if innings.innings_number == 2:
-        first_innings = session.scalar(
+    if _is_chase_innings(match.id, innings.innings_number):
+        previous_innings = session.scalar(
             select(Innings).where(
                 Innings.match_id == match.id,
-                Innings.innings_number == 1,
+                Innings.innings_number == innings.innings_number - 1,
             )
         )
-        if first_innings is not None:
-            first_score = reconstruct_innings_score(
+        if previous_innings is not None:
+            previous_score = reconstruct_innings_score(
                 session,
                 match_id=match.id,
-                innings_id=first_innings.id,
+                innings_id=previous_innings.id,
             )
-            target_reached = score.total_runs >= first_score.total_runs + 1
+            target_reached = score.total_runs >= previous_score.total_runs + 1
 
     innings_complete = (
         score.wickets >= MAX_WICKETS
@@ -196,22 +207,26 @@ def _advance_match_lifecycle(
         return
 
     innings.status = "completed"
-    if innings.innings_number == 2:
+    if match.id != DEMO_MATCH_ID and innings.innings_number == 2:
         match.status = "completed"
         session.flush()
         return
 
-    second_innings = session.scalar(
+    if match.id == DEMO_MATCH_ID:
+        match.status = "live"
+
+    next_innings_number = innings.innings_number + 1
+    next_innings = session.scalar(
         select(Innings).where(
             Innings.match_id == match.id,
-            Innings.innings_number == 2,
+            Innings.innings_number == next_innings_number,
         )
     )
-    if second_innings is None:
+    if next_innings is None:
         session.add(
             Innings(
                 match_id=match.id,
-                innings_number=2,
+                innings_number=next_innings_number,
                 batting_team=innings.bowling_team,
                 bowling_team=innings.batting_team,
                 status="live",

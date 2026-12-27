@@ -6,6 +6,8 @@ import {
   MAX_INNINGS_OVERS,
   classifyBucket,
   getCompletedOversKey,
+  getCurrentCycleInnings,
+  getLatestLiveInnings,
   scorePredictionBucket,
   shouldRefreshLeaderboardForOvers,
 } from '../lib/cricket'
@@ -74,12 +76,15 @@ export function PredictionsPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [matchId])
 
+  const cycleInningsList = useMemo(
+    () => getCurrentCycleInnings(liveInningsList),
+    [liveInningsList],
+  )
+
   useEffect(() => {
-    const active = liveInningsList.find((i) => i.status === 'live')
+    const active = getLatestLiveInnings(liveInningsList)
     if (active) {
       setSelectedInnings(active.innings_number)
-    } else if (liveInningsList[0]) {
-      setSelectedInnings(liveInningsList[0].innings_number)
     }
   }, [liveInningsList, matchId])
 
@@ -265,7 +270,7 @@ export function PredictionsPanel({
                   value={selectedInnings}
                   onChange={(e) => setSelectedInnings(Number(e.target.value))}
                 >
-                  {liveInningsList.map((inn) => (
+                  {cycleInningsList.map((inn) => (
                     <option key={inn.id} value={inn.innings_number}>
                       Innings {inn.innings_number} ({inn.status})
                     </option>

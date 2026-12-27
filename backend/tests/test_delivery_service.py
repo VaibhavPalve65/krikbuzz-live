@@ -106,7 +106,10 @@ def _seed_match(session: Session, match_id: str = "service-test") -> tuple[Match
 
 
 def _seed_completed_first_innings(
-    session: Session, first_innings_runs: int = 1
+    session: Session,
+    first_innings_runs: int = 1,
+    *,
+    match_id: str = "standard-match",
 ) -> tuple[
     Match,
     Innings,
@@ -116,36 +119,46 @@ def _seed_completed_first_innings(
     Player,
     Player,
 ]:
-    match = bootstrap_demo_match(session)
-    first_innings = session.scalar(
-        select(Innings).where(
-            Innings.match_id == DEMO_MATCH_ID,
-            Innings.innings_number == 1,
+    session.execute(
+        text(
+            "TRUNCATE TABLE balls, innings, players, matches "
+            "RESTART IDENTITY CASCADE"
         )
     )
-    assert first_innings is not None
-    batters = session.scalars(
-        select(Player)
-        .where(Player.match_id == DEMO_MATCH_ID, Player.team_name == INDIA)
-        .order_by(Player.id)
-    ).all()
-    first_bowler = session.scalar(
-        select(Player).where(
-            Player.match_id == DEMO_MATCH_ID,
-            Player.team_name == AUSTRALIA,
-        )
+    match = Match(id=match_id, name="Standard Two-Innings Test", status="live")
+    first_innings = Innings(
+        match=match,
+        innings_number=1,
+        batting_team=INDIA,
+        bowling_team=AUSTRALIA,
+        status="live",
     )
-    second_batters = session.scalars(
-        select(Player)
-        .where(Player.match_id == DEMO_MATCH_ID, Player.team_name == AUSTRALIA)
-        .order_by(Player.id)
-    ).all()
-    second_bowler = session.scalar(
-        select(Player).where(
-            Player.match_id == DEMO_MATCH_ID,
-            Player.team_name == INDIA,
+    ind_players = [
+        Player(
+            match=match,
+            name=f"IND {i}",
+            team_name=INDIA,
+            role="batter" if i < 6 else "bowler",
         )
-    )
+        for i in range(11)
+    ]
+    aus_players = [
+        Player(
+            match=match,
+            name=f"AUS {i}",
+            team_name=AUSTRALIA,
+            role="batter" if i < 6 else "bowler",
+        )
+        for i in range(11)
+    ]
+    session.add(match)
+    session.add(first_innings)
+    session.add_all(ind_players + aus_players)
+    session.flush()
+    batters = ind_players
+    first_bowler = aus_players[-1]
+    second_batters = aus_players
+    second_bowler = ind_players[-1]
     assert len(batters) >= 10
     assert len(second_batters) >= 10
     assert first_bowler is not None
@@ -166,7 +179,7 @@ def _seed_completed_first_innings(
         )
     second_innings = session.scalar(
         select(Innings).where(
-            Innings.match_id == DEMO_MATCH_ID,
+            Innings.match_id == match.id,
             Innings.innings_number == 2,
         )
     )
@@ -629,3 +642,159 @@ def test_concurrent_second_innings_completion_has_one_winner(
 
     assert not worker.is_alive()
     assert isinstance(result.get("error"), CompletedMatchError)
+
+
+def test_demo_match_cycles_innings_two_to_three_and_four_to_five_with_targets(
+    db_session: Session,
+) -> None:
+    db_session.execute(
+        text(
+            "TRUNCATE TABLE balls, innings, players, matches "
+            "RESTART IDENTITY CASCADE"
+        )
+    )
+    match = Match(id="demo", name="India AI Open Demo", status="live")
+    first = Innings(
+        match=match,
+        innings_number=1,
+        batting_team=INDIA,
+        bowling_team=AUSTRALIA,
+        status="live",
+    )
+    session_players = [
+        Player(match=match, name=f"IND {i}", team_name=INDIA, role="batter" if i < 6 else "bowler")
+        for i in range(11)
+    ] + [
+        Player(match=match, name=f"AUS {i}", team_name=AUSTRALIA, role="batter" if i < 6 else "bowler")
+        for i in range(11)
+    ]
+    db_session.add(match)
+    db_session.add(first)
+    db_session.add_all(session_players)
+    db_session.flush()
+
+    ind_players = [p for p in session_players if p.team_name == INDIA]
+    aus_players = [p for p in session_players if p.team_name == AUSTRALIA]
+
+    def bowl_all_out(innings: Innings, batters: list[Player], bowler: Player, runs_first: int) -> None:
+        for index, batter in enumerate(batters[:10]):
+            record_delivery(
+                db_session,
+                match_id=match.id,
+                innings_id=innings.id,
+                batter_id=batter.id,
+                bowler_id=bowler.id,
+                delivery=Delivery(
+                    batter_runs=runs_first if index == 0 else 0,
+                    wicket=True,
+                    wicket_type="bowled",
+                ),
+                dismissed_player_id=batter.id,
+            )
+
+    # Innings 1: India scores 4 all out -> innings 2 created (target 5)
+    bowl_all_out(first, ind_players, aus_players[-1], runs_first=4)
+    db_session.refresh(match)
+    db_session.refresh(first)
+    assert match.status == "live"
+    assert first.status == "completed"
+
+    second = db_session.scalar(
+        select(Innings).where(Innings.match_id == "demo", Innings.innings_number == 2)
+    )
+    assert second is not None
+    assert (second.batting_team, second.bowling_team, second.status) == (AUSTRALIA, INDIA, "live")
+
+    # Innings 2: tie at 4 (not complete), then score 1 to reach target 5 -> innings 3 created
+    record_delivery(
+        db_session,
+        match_id="demo",
+        innings_id=second.id,
+        batter_id=aus_players[0].id,
+        bowler_id=ind_players[-1].id,
+        delivery=Delivery(batter_runs=4),
+    )
+    db_session.refresh(second)
+    assert second.status == "live"
+
+    record_delivery(
+        db_session,
+        match_id="demo",
+        innings_id=second.id,
+        batter_id=aus_players[0].id,
+        bowler_id=ind_players[-1].id,
+        delivery=Delivery(batter_runs=1),
+    )
+    db_session.refresh(match)
+    db_session.refresh(second)
+    assert match.status == "live"
+    assert second.status == "completed"
+
+    third = db_session.scalar(
+        select(Innings).where(Innings.match_id == "demo", Innings.innings_number == 3)
+    )
+    assert third is not None
+    assert (third.batting_team, third.bowling_team, third.status) == (INDIA, AUSTRALIA, "live")
+
+    # Innings 3: India scores 10 all out -> innings 4 created (target 11, NOT innings 1's target 5!)
+    bowl_all_out(third, ind_players, aus_players[-1], runs_first=10)
+    db_session.refresh(match)
+    db_session.refresh(third)
+    assert match.status == "live"
+    assert third.status == "completed"
+
+    fourth = db_session.scalar(
+        select(Innings).where(Innings.match_id == "demo", Innings.innings_number == 4)
+    )
+    assert fourth is not None
+    assert (fourth.batting_team, fourth.bowling_team, fourth.status) == (AUSTRALIA, INDIA, "live")
+
+    # Innings 4: scoring 6 (> innings 1 target 5) must NOT complete innings 4; target is 11.
+    record_delivery(
+        db_session,
+        match_id="demo",
+        innings_id=fourth.id,
+        batter_id=aus_players[0].id,
+        bowler_id=ind_players[-1].id,
+        delivery=Delivery(batter_runs=6),
+    )
+    db_session.refresh(fourth)
+    assert fourth.status == "live"
+
+    # Reaching 10 (tied) still live; reaching 11 completes innings 4 and starts innings 5.
+    record_delivery(
+        db_session,
+        match_id="demo",
+        innings_id=fourth.id,
+        batter_id=aus_players[0].id,
+        bowler_id=ind_players[-1].id,
+        delivery=Delivery(batter_runs=4),
+    )
+    db_session.refresh(fourth)
+    assert fourth.status == "live"
+
+    record_delivery(
+        db_session,
+        match_id="demo",
+        innings_id=fourth.id,
+        batter_id=aus_players[0].id,
+        bowler_id=ind_players[-1].id,
+        delivery=Delivery(batter_runs=1),
+    )
+    db_session.refresh(match)
+    db_session.refresh(fourth)
+    assert match.status == "live"
+    assert fourth.status == "completed"
+
+    fifth = db_session.scalar(
+        select(Innings).where(Innings.match_id == "demo", Innings.innings_number == 5)
+    )
+    assert fifth is not None
+    assert (fifth.batting_team, fifth.bowling_team, fifth.status) == (INDIA, AUSTRALIA, "live")
+
+    # All 25 historical balls retained with strictly increasing seq 1..25 across cycles.
+    all_balls = db_session.scalars(
+        select(Ball).where(Ball.match_id == "demo").order_by(Ball.seq)
+    ).all()
+    assert len(all_balls) == 25
+    assert [ball.seq for ball in all_balls] == list(range(1, 26))
